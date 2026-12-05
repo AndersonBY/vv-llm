@@ -59,7 +59,13 @@
     ],
     "error": {
       "class": "APIStatusError",
-      "message": "{'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'synthetic stream error'}}"
+      "body": {
+        "type": "error",
+        "error": {
+          "type": "overloaded_error",
+          "message": "synthetic stream error"
+        }
+      }
     }
   },
   "anthropic/True": {
@@ -90,7 +96,13 @@
     ],
     "error": {
       "class": "APIStatusError",
-      "message": "{'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'synthetic stream error'}}"
+      "body": {
+        "type": "error",
+        "error": {
+          "type": "overloaded_error",
+          "message": "synthetic stream error"
+        }
+      }
     }
   },
   "responses/False": {

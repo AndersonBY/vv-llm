@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
+from anthropic import APIStatusError
 import httpx2
 import pytest
 
@@ -279,6 +280,8 @@ def run_case(protocol, case, stream, is_async=False, backend=None, early=False, 
                         except Exception as error:
                             if capture_error:
                                 assert len(requests) == 1
+                                if isinstance(error, APIStatusError):
+                                    return result, chunks, {"class": type(error).__name__, "body": error.body}
                                 return result, chunks, {"class": type(error).__name__, "message": str(error)}
                             raise
                 else:

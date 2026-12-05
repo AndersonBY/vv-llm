@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.10.11 - 2026-12-05
+## 0.10.12 - 2026-12-05
 
 - Add `MiniMax-M4` through shared contract 1.3.12 (catalog revision 30).
+- Check Anthropic stream errors against their structured body across SDK versions.
 
 ## 0.10.10 - 2026-12-02
 
