@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.11 - 2026-12-05
+
+- Add `MiniMax-M4` through shared contract 1.3.12 (catalog revision 30).
+
 ## 0.10.10 - 2026-12-02
 
 - Add ZhipuAI `glm-5.4` through shared contract 1.3.11 (catalog revision 29),

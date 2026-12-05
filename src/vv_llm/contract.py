@@ -14,12 +14,12 @@ from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any, Final
 
-_PACKAGE = "vv_llm._contract.v1_3_11"
+_PACKAGE = "vv_llm._contract.v1_3_12"
 _LOCK_NAME = "consumer-lock.v1.json"
 _MANIFEST_NAME = "manifest.json"
 _CHECKSUMS_NAME = "checksums.sha256"
 _DEFAULT_CATALOG = "default-chat-catalog.json"
-CONSUMER_LOCK_SHA256: Final[str] = "a8b59d9678f5317308fc1150e7cb6aecc812edec617cfd47b8126595d9efa03c"
+CONSUMER_LOCK_SHA256: Final[str] = "8938a3c4464053a789221536a226920ddd8bba98515acb1526db18d302f54944"
 
 
 class ContractIntegrityError(RuntimeError):
@@ -64,10 +64,10 @@ class ContractVerification:
         return self.ok
 
 
-CONTRACT_VERSION: Final[str] = "1.3.11"
+CONTRACT_VERSION: Final[str] = "1.3.12"
 SCHEMA_VERSION: Final[int] = 2
 FIXTURE_VERSION: Final[int] = 2
-CATALOG_REVISION: Final[int] = 29
+CATALOG_REVISION: Final[int] = 30
 
 
 def _resource(name: str):
