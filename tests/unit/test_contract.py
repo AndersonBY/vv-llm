@@ -37,10 +37,10 @@ def test_vendored_contract_matches_consumer_lock():
 
     assert result.ok, result.mismatches
     assert result.artifact_count == 18
-    assert info.contract_version == "1.3.12"
+    assert info.contract_version == "1.3.13"
     assert info.schema_version == 2
     assert info.fixture_version == 2
-    assert info.catalog_revision == 30
+    assert info.catalog_revision == 31
     assert contract_api.CATALOG_REVISION == info.catalog_revision
     assert info.consumer_lock_sha256 == CONSUMER_LOCK_SHA256
 
@@ -83,6 +83,22 @@ def test_runtime_defaults_are_exactly_the_locked_catalog():
     }
     anthropic_models = catalog["backends"]["anthropic"]["models"]
     assert openai_models["gpt-6.1-terra"] == {**openai_models["gpt-6-sol"], "id": "gpt-6.1-terra"}
+    assert openai_models["gpt-6.3-astra"] == {
+        "id": "gpt-6.3-astra",
+        "context_length": 1050000,
+        "max_output_tokens": 128000,
+        "function_call_available": True,
+        "response_format_available": True,
+        "native_multimodal": True,
+        "capabilities": {
+            "tools": True,
+            "structured_output": "json_schema",
+            "input_modalities": ["text", "image", "audio"],
+            "output_modalities": ["text"],
+            "streaming": True,
+            "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        },
+    }
     gemini_models = catalog["backends"]["gemini"]["models"]
     assert gemini_models["gemini-4-carbon"] == {**gemini_models["gemini-4-argon"], "id": "gemini-4-carbon"}
     assert anthropic_models["claude-sonnet-5-5"] == {**anthropic_models["claude-sonnet-5"], "id": "claude-sonnet-5-5"}
@@ -149,7 +165,7 @@ def test_runtime_rejects_tampered_consumer_lock(monkeypatch):
 def test_sync_checker_rejects_tampered_consumer_lock(tmp_path):
     repository_root = Path(__file__).parents[2]
     source = tmp_path / "vv-llm-contract"
-    shutil.copytree(repository_root / "src" / "vv_llm" / "_contract" / "v1_3_12", source)
+    shutil.copytree(repository_root / "src" / "vv_llm" / "_contract" / "v1_3_13", source)
     lock = source / "consumer-lock.v1.json"
     lock.write_bytes(lock.read_bytes() + b"tampered")
 
@@ -179,7 +195,7 @@ def test_sync_checker_rejects_unsafe_artifact_paths(relative):
 def test_sync_checker_rejects_unlocked_vendor_files(tmp_path):
     repository_root = Path(__file__).parents[2]
     source = tmp_path / "contract"
-    shutil.copytree(repository_root / "src" / "vv_llm" / "_contract" / "v1_3_12", source)
+    shutil.copytree(repository_root / "src" / "vv_llm" / "_contract" / "v1_3_13", source)
     (source / "unexpected.json").write_text("{}", encoding="utf-8")
     sync_contract = runpy.run_path(str(repository_root / "scripts" / "sync_contract.py"))
     lock = sync_contract["_lock_at"](source)
@@ -191,7 +207,7 @@ def test_sync_checker_rejects_unlocked_vendor_files(tmp_path):
 
 def test_check_with_source_compares_vendor_and_source(tmp_path):
     repository_root = Path(__file__).parents[2]
-    vendor = repository_root / "src" / "vv_llm" / "_contract" / "v1_3_12"
+    vendor = repository_root / "src" / "vv_llm" / "_contract" / "v1_3_13"
     source = tmp_path / "contract"
     shutil.copytree(vendor, source)
     sync_contract = runpy.run_path(str(repository_root / "scripts" / "sync_contract.py"))

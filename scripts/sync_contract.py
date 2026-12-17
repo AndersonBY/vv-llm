@@ -20,10 +20,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-VENDOR_ROOT = ROOT / "src" / "vv_llm" / "_contract" / "v1_3_12"
+VENDOR_ROOT = ROOT / "src" / "vv_llm" / "_contract" / "v1_3_13"
 META_FILES = ("manifest.json", "checksums.sha256", "consumer-lock.v1.json")
-CONTRACT_VERSION = "1.3.12"
-CONSUMER_LOCK_SHA256 = "8938a3c4464053a789221536a226920ddd8bba98515acb1526db18d302f54944"
+CONTRACT_VERSION = "1.3.13"
+CONSUMER_LOCK_SHA256 = "d1d63c2b305aab540c320e55e4a9cacd46c5231a67d306f40bb5c034fdd328b3"
 ARTIFACT_ROOTS = frozenset({"catalog", "fixtures", "schemas"})
 ALLOWED_EXTRA_FILES = frozenset({"__init__.py"})
 
