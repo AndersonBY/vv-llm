@@ -8,9 +8,12 @@ from typing import Any
 import pytest
 from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
 
+import vv_llm.chat_clients.openai_compatible_client as openai_compat_mod
 from vv_llm.chat_clients.openai_client import AsyncOpenAIChatClient, OpenAIChatClient
 from vv_llm.chat_clients.openai_compatible_client import _uses_max_completion_tokens
 from vv_llm.settings import Settings
+from vv_llm.types.chat_request import ModelCapabilities
+from vv_llm.types.enums import BackendType
 
 
 ENDPOINT_ID = "openai-compatible-test"
@@ -70,23 +73,34 @@ def _bind_raw_client(client: Any, create: Callable[..., Any], model: str) -> Non
         ("gpt-5", True),
         ("gpt-5.6-luna", True),
         ("openai/gpt-5-mini", True),
+        ("gpt-5-codex", True),
         ("gpt-6-sol", True),
         ("gpt-6-luna", True),
+        ("gpt-6.3-astra", True),
         ("gpt-60", False),
         ("o1", True),
         ("o1-preview", True),
+        ("o1-mini", True),
         ("openai/o3", True),
         ("o3-mini", True),
-        ("openai/o3-mini-high", True),
         ("o3-pro", True),
         ("o4-mini", True),
         ("gpt-4o", False),
+        ("gpt-4.1", False),
         ("o11", False),
         ("custom-o3", False),
+        ("deepseek/o3", False),
     ],
 )
-def test_reasoning_model_detection_is_strict(model: str, expected: bool) -> None:
+def test_reasoning_model_detection_uses_contract_catalog(model: str, expected: bool) -> None:
+    assert not hasattr(openai_compat_mod, "_REASONING_MODEL_RE")
     assert _uses_max_completion_tokens(model) is expected
+
+
+def test_custom_openai_model_uses_declared_capabilities() -> None:
+    custom_caps = ModelCapabilities(reasoning_efforts=["low", "high"])
+    assert _uses_max_completion_tokens("custom-reasoning-endpoint", capabilities=custom_caps, backend_name=BackendType.OpenAI) is True
+    assert _uses_max_completion_tokens("custom-reasoning-endpoint", capabilities=custom_caps, backend_name=BackendType.DeepSeek) is False
 
 
 def test_sync_explicit_max_tokens_uses_completion_tokens_for_reasoning_model() -> None:

@@ -2,7 +2,6 @@
 # @Date:   2024-07-26 14:48:55
 import json
 from asyncio import CancelledError
-import re
 from functools import cached_property
 from collections.abc import Iterable, Mapping
 from typing import Any, TYPE_CHECKING, overload, Literal, cast
@@ -19,9 +18,9 @@ from openai.types.chat.chat_completion_stream_options_param import ChatCompletio
 from openai.types.chat.chat_completion_prediction_content_param import ChatCompletionPredictionContentParam
 from anthropic.types.thinking_config_param import ThinkingConfigParam
 
-from ..types.chat_request import CapabilityPolicy
+from ..types.chat_request import CapabilityPolicy, ModelCapabilities, ThinkingCapability
 from .reasoning import merge_reasoning_body, resolve_reasoning_effort, normalize_gemini_body, uses_gemini_thinking_levels
-from .base_client import _prepare_model, BaseChatClient, BaseAsyncChatClient
+from .base_client import _effective_capabilities, _prepare_model, BaseChatClient, BaseAsyncChatClient
 from .utils import (
     cutoff_messages,
     get_message_token_counts,
@@ -72,14 +71,40 @@ if TYPE_CHECKING:
 
 
 _MISSING = object()
-_REASONING_MODEL_RE = re.compile(r"^(?:gpt-[56](?:[.-]|$)|o(?:1|3|4)(?:[.-]|$))", re.IGNORECASE)
+_REASONING_THINKING_MODES = frozenset({ThinkingCapability.CONFIGURABLE, ThinkingCapability.ALWAYS_ENABLED})
+_REASONING_THINKING_STRINGS = frozenset({"configurable", "always_enabled"})
 
 
-def _uses_max_completion_tokens(model_id: str | None) -> bool:
-    """Return whether a Chat Completions model requires the completion-token field."""
-    if not model_id:
+def _capabilities_use_max_completion_tokens(capabilities: ModelCapabilities | Mapping[str, Any] | None) -> bool:
+    if capabilities is None:
         return False
-    return _REASONING_MODEL_RE.match(model_id.rsplit("/", 1)[-1]) is not None
+    if isinstance(capabilities, ModelCapabilities):
+        return capabilities.reasoning_efforts is not None or capabilities.thinking in _REASONING_THINKING_MODES
+    if isinstance(capabilities, Mapping):
+        return capabilities.get("reasoning_efforts") is not None or capabilities.get("thinking") in _REASONING_THINKING_STRINGS
+    return False
+
+
+def _uses_max_completion_tokens(
+    model_id: str | None,
+    *,
+    capabilities: ModelCapabilities | Mapping[str, Any] | None = None,
+    backend_name: BackendType | None = None,
+) -> bool:
+    """Determine Chat Completions max_completion_tokens requirement from vv-llm-contract catalog metadata."""
+    if (backend_name is None or backend_name is BackendType.OpenAI) and _capabilities_use_max_completion_tokens(capabilities):
+        return True
+    if not model_id or (backend_name is not None and backend_name is not BackendType.OpenAI):
+        return False
+    normalized = model_id.strip()
+    if normalized.lower().startswith("openai/"):
+        normalized = normalized.split("/", 1)[1]
+    elif "/" in normalized:
+        return False
+    catalog_entry = defs.OPENAI_MODELS.get(normalized)
+    if not isinstance(catalog_entry, Mapping):
+        return False
+    return _capabilities_use_max_completion_tokens(catalog_entry.get("capabilities"))
 
 
 def _get_explicit_field(value: Any, field_name: str) -> Any:
@@ -501,7 +526,11 @@ class OpenAICompatibleChatClient(BaseChatClient):
             else:
                 max_tokens = self.model_setting.context_length - token_counts - 64
 
-        if _uses_max_completion_tokens(self.model_id):
+        if _uses_max_completion_tokens(
+            self.model_id,
+            capabilities=_effective_capabilities(self) if self.backend_name is BackendType.OpenAI else None,
+            backend_name=self.backend_name,
+        ):
             if max_completion_tokens is NOT_GIVEN:
                 max_completion_tokens = max_tokens
             max_tokens = NOT_GIVEN
@@ -1225,7 +1254,11 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
             else:
                 max_tokens = self.model_setting.context_length - token_counts - 64
 
-        if _uses_max_completion_tokens(self.model_id):
+        if _uses_max_completion_tokens(
+            self.model_id,
+            capabilities=_effective_capabilities(self) if self.backend_name is BackendType.OpenAI else None,
+            backend_name=self.backend_name,
+        ):
             if max_completion_tokens is NOT_GIVEN:
                 max_completion_tokens = max_tokens
             max_tokens = NOT_GIVEN
@@ -1249,10 +1282,7 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                 req_max_output_tokens = cast(int, max_tokens)
 
             if tools_params.get("tools", []):
-                try:
-                    tools_params["tools"] = [tool_schema_for_response_api(tool) for tool in cast(list[Any], tools_params["tools"])]
-                except Exception:
-                    pass
+                tools_params["tools"] = [tool_schema_for_response_api(tool) for tool in cast(list[Any], tools_params["tools"])]
 
             if self.stream:
 

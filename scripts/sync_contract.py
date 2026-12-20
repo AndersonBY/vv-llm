@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VENDOR_ROOT = ROOT / "src" / "vv_llm" / "_contract" / "v1_3_13"
 META_FILES = ("manifest.json", "checksums.sha256", "consumer-lock.v1.json")
 CONTRACT_VERSION = "1.3.13"
-CONSUMER_LOCK_SHA256 = "d1d63c2b305aab540c320e55e4a9cacd46c5231a67d306f40bb5c034fdd328b3"
+CONSUMER_LOCK_SHA256 = "262cce119c046241d12eadf2ef6349769c2a534a7167d8e5c3a4431c87819f17"
 ARTIFACT_ROOTS = frozenset({"catalog", "fixtures", "schemas"})
 ALLOWED_EXTRA_FILES = frozenset({"__init__.py"})
 
