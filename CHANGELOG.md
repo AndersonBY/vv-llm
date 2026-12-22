@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.0 - 2026-12-22
+
+- Send the full chat history and propagate provider context-window errors. Remove
+  explicit `context_length_control="latest"` when upgrading. `skip_cutoff` is
+  accepted for compatibility and no longer changes the request.
+- Leave output limits to OpenAI-compatible providers unless explicitly set.
+  Native Anthropic Messages uses the configured `max_output_tokens` by default.
+  Pass `max_tokens` for custom models without a configured limit.
+- Move local tokenizers to `vv-llm[tokenizers]`. The `server` extra includes them.
+  Use the correct vocabulary when switching Qwen models and surface remote
+  counting errors to callers.
+- Load providers on demand, reduce model configuration overhead and stream
+  Anthropic tool arguments with fewer allocations.
+- Replace the Anthropic SDK with an httpx2 client for Messages, Bedrock and
+  Vertex AI. Native `raw_client` and response objects now use vv-llm types.
+  Streaming starts on first iteration.
+
 ## 0.10.14 - 2026-12-22
 
 - Add `qwen4-max` and `qwen4-35b-a3b` through shared contract 1.3.14 (catalog revision 33).

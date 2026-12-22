@@ -94,19 +94,19 @@ def test_native_anthropic_roundtrip_does_not_import_either_sdk() -> None:
             with httpx2.Client(trust_env=False) as http:
                 client = create_chat_client(BackendType.Anthropic, model="test-model", settings=config, http_client=http)
                 assert client.temperature is ANTHROPIC_NOT_GIVEN
-                stream = client.create_completion(messages=messages, stream=True, skip_cutoff=True, max_tokens=32)
+                stream = client.create_completion(messages=messages, stream=True)
                 assert "".join(chunk.content or "" for chunk in stream) == "answer"
 
             async def run():
                 async with httpx2.AsyncClient(trust_env=False) as http:
                     client = create_async_chat_client(BackendType.Anthropic, model="test-model", settings=config, http_client=http)
-                    stream = await client.create_completion(messages=messages, stream=True, skip_cutoff=True, max_tokens=32)
+                    stream = await client.create_completion(messages=messages, stream=True)
                     assert "".join([chunk.content or "" async for chunk in stream]) == "answer"
 
             asyncio.run(run())
-            assert "openai" not in sys.modules and "anthropic" not in sys.modules
+            assert not {"openai", "anthropic", "tiktoken", "qwen_tokenizer", "deepseek_tokenizer"} & sys.modules.keys()
         """)
-        assert len(requests) == 2
+        assert [body["max_tokens"] for body in requests] == [32, 32]
 
 
 def test_anthropic_compatible_endpoint_reuses_only_openai() -> None:

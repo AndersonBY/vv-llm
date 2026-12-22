@@ -351,9 +351,9 @@ none/minimal 仍返回推理内容，而显式 disabled 没有返回推理内容
 - **工具调用** — 跨后端标准化的 tool/function calling
 - **多模态** — 支持文本 + 图片输入
 - **思维链/推理** — 获取 Claude、DeepSeek Reasoner 等模型的推理过程
-- **Token 统计** — 按模型使用对应分词器（tiktoken、deepseek-tokenizer、qwen-tokenizer）
+- **按需统计 Token** — 支持本地分词器、提供商计数接口和 Token Server
 - **速率限制** — RPM/TPM 控制，支持 memory、Redis、DiskCache 后端
-- **上下文长度控制** — 自动截断消息以适配模型限制
+- **上下文窗口** — 将完整对话交给提供商判断是否超限
 - **Prompt 缓存** — 支持 Anthropic prompt caching
 - **重试与退避** — 可配置的重试逻辑
 - **版本化 middleware** — provider adapter 外稳定的 `v1` 请求、响应和错误 hook
@@ -473,24 +473,39 @@ OpenAI-compatible chat completion 通过 `usage.prompt_tokens_details.cached_tok
 
 对通用 OpenAI-compatible 后端，缓存读取字段省略时仍保持未知，显式的 `cached_tokens: 0` 则保留为观测零。Moonshot 的冷请求可能同时省略顶层 `cached_tokens` 和 `prompt_tokens_details`；仅在两者都完全省略时，vv-llm 才依据 provider 契约投影 `prompt_tokens_details.cached_tokens = 0`。显式 `null` 或无效缓存值继续保持未知。
 
+## 上下文窗口与输出上限
+
+聊天客户端在转换协议时保留完整历史，发送前不会分词、调用 Token Server 或截断消息。提供商因上下文超限拒绝请求时，调用方会收到错误。需要压缩历史时，请在应用层处理，保留配对的工具调用和结果。可选的 TPM 限流仍会独立估算用量。
+
+OpenAI 兼容的 Chat Completions 和 Responses 请求默认省略输出上限。如需指定预算，传入 `max_tokens`，客户端会映射到对应的协议字段。原生 Anthropic Messages 必须指定输出上限，未传时使用模型配置的 `max_output_tokens`。自定义模型缺少此配置时，请显式传入 `max_tokens`。
+
+升级时请移除显式传入的 `context_length_control="latest"`，该选项现在会触发 `ValueError`。旧参数 `skip_cutoff` 仍可传入，已不影响请求。
+
 ## 工具函数
 
 ```python
-from vv_llm.chat_clients import format_messages, get_token_counts, get_message_token_counts
+from vv_llm.chat_clients import (
+    format_messages,
+    get_token_counts,
+    get_message_token_counts,
+)
 ```
 
 | 函数 | 说明 |
 |---|---|
 | `format_messages` | 多模态/工具消息格式标准化 |
 | `get_token_counts` | 文本 token 统计 |
-| `get_message_token_counts` | 消息级 token 统计 |
+| `get_message_token_counts` | 估算消息、工具和图片的 token 数 |
+
+本地计数需安装 `vv-llm[tokenizers]`。使用已配置的 Token Server 或提供商计数接口时无需安装本地分词器。计数请求失败会抛出异常。实际用量以响应中的 `usage` 为准。
 
 ## 可选依赖
 
 ```bash
 pip install 'vv-llm[redis]'      # Redis 限流后端
 pip install 'vv-llm[diskcache]'  # DiskCache 限流后端
-pip install 'vv-llm[server]'     # FastAPI token server
+pip install 'vv-llm[tokenizers]' # 本地分词计数
+pip install 'vv-llm[server]'     # FastAPI 计数服务，包含本地分词器
 pip install 'vv-llm[vertex]'     # Google Vertex AI
 pip install 'vv-llm[bedrock]'    # AWS Bedrock
 ```

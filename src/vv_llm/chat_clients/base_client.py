@@ -142,6 +142,8 @@ class BaseChatClient(_ChatDefaults, ABC):
         self.model = model or self.DEFAULT_MODEL
         self.stream = stream
         self.temperature = temperature
+        if context_length_control != ContextLengthControlType.Provider:
+            raise ValueError("Automatic truncation was removed. Manage history before sending messages and omit context_length_control.")
         self.context_length_control = context_length_control
         self.random_endpoint = random_endpoint
         self.endpoint_id = endpoint_id
@@ -631,6 +633,8 @@ class BaseAsyncChatClient(_ChatDefaults, ABC):
         self.model = model or self.DEFAULT_MODEL
         self.stream = stream
         self.temperature = temperature
+        if context_length_control != ContextLengthControlType.Provider:
+            raise ValueError("Automatic truncation was removed. Manage history before sending messages and omit context_length_control.")
         self.context_length_control = context_length_control
         self.random_endpoint = random_endpoint
         self.endpoint_id = endpoint_id

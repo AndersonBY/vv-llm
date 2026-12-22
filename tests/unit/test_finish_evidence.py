@@ -161,6 +161,14 @@ def server(protocol, case, stream, transport=None):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert (self.path.endswith("invoke-with-response-stream") if transport == "anthropic_bedrock" else request.get("stream", False)) is stream
             requests.append(request)
+            if case == "context_length_exceeded":
+                body = json.dumps({"error": {"message": "context window exceeded", "type": "invalid_request_error", "code": case}}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             content_type, body = (
                 wire(protocol, "completed" if protocol == "responses" else "stop" if protocol == "openai" else "end_turn", stream)
                 if case == "error"
@@ -260,7 +268,7 @@ def run_case(protocol, case, stream, is_async=False, backend=None, early=False, 
                 )
             client = factory(BackendType(backend), model="test-model", settings=configured, http_client=custom)
             try:
-                kwargs = {"messages": [{"role": "user", "content": "hello"}], "stream": stream, "max_tokens": 32, "skip_cutoff": True}
+                kwargs = {"messages": [{"role": "user", "content": "hello"}], "stream": stream}
                 result = await client.create_completion(**kwargs) if is_async else client.create_completion(**kwargs)
                 chunks = []
                 if stream:
@@ -288,6 +296,8 @@ def run_case(protocol, case, stream, is_async=False, backend=None, early=False, 
                 else:
                     chunks = [result]
                 assert len(requests) == 1
+                limits = {key: requests[0][key] for key in ("max_tokens", "max_completion_tokens", "max_output_tokens") if key in requests[0]}
+                assert limits == ({"max_tokens": 32} if protocol == "anthropic" else {})
                 return result, chunks
             finally:
                 if is_async:

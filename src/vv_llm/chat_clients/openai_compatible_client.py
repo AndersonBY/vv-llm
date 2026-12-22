@@ -14,8 +14,6 @@ from ..types.chat_request import CapabilityPolicy, ModelCapabilities, ThinkingCa
 from .reasoning import NOT_GIVEN, is_not_given, merge_reasoning_body, resolve_reasoning_effort, normalize_gemini_body, uses_gemini_thinking_levels
 from .base_client import _effective_capabilities, _prepare_model, BaseChatClient, BaseAsyncChatClient
 from .utils import (
-    cutoff_messages,
-    get_message_token_counts,
     ToolCallContentProcessor,
     generate_tool_use_system_prompt,
 )
@@ -101,6 +99,48 @@ def _uses_max_completion_tokens(
     if not isinstance(catalog_entry, Mapping):
         return False
     return _capabilities_use_max_completion_tokens(catalog_entry.get("capabilities"))
+
+
+def _prepare_tools(
+    messages: list,
+    tools: Iterable[ToolParam] | NotGiven,
+    tool_choice: ToolChoice | NotGiven,
+    native_tools: bool,
+    response_api: bool,
+) -> tuple[list, dict[str, object]]:
+    if not tools or is_not_given(tools):
+        return messages, {}
+    if native_tools:
+        params: dict[str, object] = {"tools": [tool_schema_for_response_api(tool) for tool in tools] if response_api else tools}
+        if not is_not_given(tool_choice):
+            params["tool_choice"] = tool_choice
+        return messages, params
+
+    prompt = generate_tool_use_system_prompt(json.dumps(list(tools), ensure_ascii=False))
+    if messages and messages[0].get("role") == "system":
+        return [{**messages[0], "content": messages[0]["content"] + "\n\n" + prompt}, *messages[1:]], {}
+    return [{"role": "system", "content": prompt}, *messages], {}
+
+
+def _output_limits(
+    client: BaseChatClient | BaseAsyncChatClient,
+    response_api: bool,
+    max_tokens: int | None | NotGiven,
+    max_completion_tokens: int | None | OpenAINotGiven,
+) -> dict[str, int]:
+    if max_completion_tokens is not None and not is_not_given(max_completion_tokens):
+        return {"max_output_tokens" if response_api else "max_completion_tokens": max_completion_tokens}
+    if max_tokens is None or is_not_given(max_tokens):
+        return {}
+    if response_api:
+        return {"max_output_tokens": max_tokens}
+    if _uses_max_completion_tokens(
+        client.model_id,
+        capabilities=_effective_capabilities(client) if client.backend_name is BackendType.OpenAI else None,
+        backend_name=client.backend_name,
+    ):
+        return {"max_completion_tokens": max_tokens}
+    return {"max_tokens": max_tokens}
 
 
 def _get_explicit_field(value: Any, field_name: str) -> Any:
@@ -485,53 +525,11 @@ class OpenAICompatibleChatClient(BaseChatClient):
         # Get thinking tags for the current backend
         start_tag, end_tag = get_thinking_tags(self.backend_name)
 
-        if not skip_cutoff and self.context_length_control == ContextLengthControlType.Latest:
-            messages = cutoff_messages(
-                messages,
-                max_count=self.model_setting.context_length,
-                backend=self.backend_name,
-                model=self.model,
-            )
-
-        if tools:
-            if self.model_setting.function_call_available:
-                tools_params = {"tools": tools}
-                if not is_not_given(tool_choice):
-                    tools_params["tool_choice"] = tool_choice
-            else:
-                tools_str = json.dumps(tools, ensure_ascii=False, indent=None)
-                additional_system_prompt = generate_tool_use_system_prompt(tools=tools_str)
-                if messages and messages[0].get("role") == "system":
-                    messages[0]["content"] += "\n\n" + additional_system_prompt
-                else:
-                    messages.insert(0, {"role": "system", "content": additional_system_prompt})
-                tools_params = {}
-        else:
-            tools_params = {}
-
-        # 只有 None 的时候才自动计算，否则就设置为 NOT_GIVEN
-        if max_tokens is None and not max_completion_tokens:
-            max_output_tokens = self.model_setting.max_output_tokens
-            native_multimodal = self.model_setting.native_multimodal
-            token_counts = get_message_token_counts(messages=messages, tools=tools, model=self.model, native_multimodal=native_multimodal)
-            if max_output_tokens is not None:
-                max_tokens = self.model_setting.context_length - token_counts - 64
-                max_tokens = min(max(max_tokens, 1), max_output_tokens)
-            else:
-                max_tokens = self.model_setting.context_length - token_counts - 64
-
-        if _uses_max_completion_tokens(
-            self.model_id,
-            capabilities=_effective_capabilities(self) if self.backend_name is BackendType.OpenAI else None,
-            backend_name=self.backend_name,
-        ):
-            if is_not_given(max_completion_tokens) and not is_not_given(max_tokens):
-                max_completion_tokens = max_tokens
-            max_tokens = NOT_GIVEN
-
         if self.endpoint is None:
             raise ValueError("Endpoint is not set")
         endpoint = self.endpoint
+        messages, request_params = _prepare_tools(messages, tools, tool_choice, self.model_setting.function_call_available, endpoint.response_api)
+        request_params.update(_output_limits(self, endpoint.response_api, max_tokens, max_completion_tokens))
         model_id = cast(str, self.model_id)
         raw_client = cast(Any, raw_client)
         self._acquire_rate_limit(endpoint, self.model, messages)
@@ -541,15 +539,6 @@ class OpenAICompatibleChatClient(BaseChatClient):
 
         if endpoint.response_api:
             response_input = messages_for_response_api(messages)
-            # Compute max_output_tokens for Responses API
-            req_max_output_tokens = None
-            if max_completion_tokens is not None and not is_not_given(max_completion_tokens):
-                req_max_output_tokens = cast(int, max_completion_tokens)
-            elif max_tokens is not None and not is_not_given(max_tokens):
-                req_max_output_tokens = cast(int, max_tokens)
-
-            if tools_params.get("tools", []):
-                tools_params["tools"] = [tool_schema_for_response_api(tool) for tool in cast(list[Any], tools_params["tools"])]
 
             if self.stream:
                 # Streaming via Responses API
@@ -559,9 +548,8 @@ class OpenAICompatibleChatClient(BaseChatClient):
                         input=response_input,
                         temperature=None if is_not_given(request_temperature) else request_temperature,
                         top_p=None if is_not_given(top_p) else top_p,
-                        max_output_tokens=req_max_output_tokens,
                         extra_body=extra_body,
-                        **tools_params,
+                        **request_params,
                     )
 
                     usage = None
@@ -590,9 +578,8 @@ class OpenAICompatibleChatClient(BaseChatClient):
                     input=response_input,
                     temperature=None if is_not_given(request_temperature) else request_temperature,
                     top_p=None if is_not_given(top_p) else top_p,
-                    max_output_tokens=req_max_output_tokens,
                     extra_body=extra_body,
-                    **tools_params,
+                    **request_params,
                 )
 
                 # Build ChatCompletion-like message
@@ -625,13 +612,11 @@ class OpenAICompatibleChatClient(BaseChatClient):
 
         options = {
             "temperature": request_temperature,
-            "max_tokens": max_tokens,
             "top_p": top_p,
             "audio": audio,
             "frequency_penalty": frequency_penalty,
             "logit_bias": logit_bias,
             "logprobs": logprobs,
-            "max_completion_tokens": max_completion_tokens,
             "metadata": metadata,
             "modalities": modalities,
             "n": n,
@@ -651,7 +636,7 @@ class OpenAICompatibleChatClient(BaseChatClient):
             "timeout": timeout,
             "stream_options": stream_options,
             "response_format": response_format if response_format and self.model_setting.response_format_available else NOT_GIVEN,
-            **tools_params,
+            **request_params,
         }
         options = {key: sdk_default if is_not_given(value) else value for key, value in options.items()}
         if self.stream:
@@ -1141,53 +1126,11 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
         # Get thinking tags for the current backend
         start_tag, end_tag = get_thinking_tags(self.backend_name)
 
-        if not skip_cutoff and self.context_length_control == ContextLengthControlType.Latest:
-            messages = cutoff_messages(
-                messages,
-                max_count=self.model_setting.context_length,
-                backend=self.backend_name,
-                model=self.model,
-            )
-
-        if tools:
-            if self.model_setting.function_call_available:
-                tools_params = {"tools": tools}
-                if not is_not_given(tool_choice):
-                    tools_params["tool_choice"] = tool_choice
-            else:
-                tools_str = json.dumps(tools, ensure_ascii=False, indent=None)
-                additional_system_prompt = generate_tool_use_system_prompt(tools=tools_str)
-                if messages and messages[0].get("role") == "system":
-                    messages[0]["content"] += "\n\n" + additional_system_prompt
-                else:
-                    messages.insert(0, {"role": "system", "content": additional_system_prompt})
-                tools_params = {}
-        else:
-            tools_params = {}
-
-        # 只有 None 的时候才自动计算，否则就设置为 NOT_GIVEN
-        if max_tokens is None and not max_completion_tokens:
-            max_output_tokens = self.model_setting.max_output_tokens
-            native_multimodal = self.model_setting.native_multimodal
-            token_counts = get_message_token_counts(messages=messages, tools=tools, model=self.model, native_multimodal=native_multimodal)
-            if max_output_tokens is not None:
-                max_tokens = self.model_setting.context_length - token_counts - 64
-                max_tokens = min(max(max_tokens, 1), max_output_tokens)
-            else:
-                max_tokens = self.model_setting.context_length - token_counts - 64
-
-        if _uses_max_completion_tokens(
-            self.model_id,
-            capabilities=_effective_capabilities(self) if self.backend_name is BackendType.OpenAI else None,
-            backend_name=self.backend_name,
-        ):
-            if is_not_given(max_completion_tokens) and not is_not_given(max_tokens):
-                max_completion_tokens = max_tokens
-            max_tokens = NOT_GIVEN
-
         if self.endpoint is None:
             raise ValueError("Endpoint is not set")
         endpoint = self.endpoint
+        messages, request_params = _prepare_tools(messages, tools, tool_choice, self.model_setting.function_call_available, endpoint.response_api)
+        request_params.update(_output_limits(self, endpoint.response_api, max_tokens, max_completion_tokens))
         model_id = cast(str, self.model_id)
         raw_client = cast(Any, raw_client)
         await self._acquire_rate_limit(endpoint, self.model, messages)
@@ -1197,14 +1140,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
 
         if endpoint.response_api:
             response_input = messages_for_response_api(messages)
-            req_max_output_tokens = None
-            if max_completion_tokens is not None and not is_not_given(max_completion_tokens):
-                req_max_output_tokens = cast(int, max_completion_tokens)
-            elif max_tokens is not None and not is_not_given(max_tokens):
-                req_max_output_tokens = cast(int, max_tokens)
-
-            if tools_params.get("tools", []):
-                tools_params["tools"] = [tool_schema_for_response_api(tool) for tool in cast(list[Any], tools_params["tools"])]
 
             if self.stream:
 
@@ -1220,9 +1155,8 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                             input=response_input,
                             temperature=None if is_not_given(request_temperature) else request_temperature,
                             top_p=None if is_not_given(top_p) else top_p,
-                            max_output_tokens=req_max_output_tokens,
                             extra_body=extra_body,
-                            **tools_params,
+                            **request_params,
                         ) as stream_response:
                             async for event in stream_response:
                                 observe_response_event(evidence, event, refusals)
@@ -1250,9 +1184,8 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                     input=response_input,
                     temperature=None if is_not_given(request_temperature) else request_temperature,
                     top_p=None if is_not_given(top_p) else top_p,
-                    max_output_tokens=req_max_output_tokens,
                     extra_body=extra_body,
-                    **tools_params,
+                    **request_params,
                 )
 
                 observe_response(evidence, response)
@@ -1284,13 +1217,11 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
 
         options = {
             "temperature": request_temperature,
-            "max_tokens": max_tokens,
             "top_p": top_p,
             "audio": audio,
             "frequency_penalty": frequency_penalty,
             "logit_bias": logit_bias,
             "logprobs": logprobs,
-            "max_completion_tokens": max_completion_tokens,
             "metadata": metadata,
             "modalities": modalities,
             "n": n,
@@ -1310,7 +1241,7 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
             "timeout": timeout,
             "stream_options": stream_options,
             "response_format": response_format if response_format and self.model_setting.response_format_available else NOT_GIVEN,
-            **tools_params,
+            **request_params,
         }
         options = {key: sdk_default if is_not_given(value) else value for key, value in options.items()}
         if self.stream:

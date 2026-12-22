@@ -35,8 +35,12 @@ def main() -> int:
         environment["PYTHONPATH"] = str(target)
         smoke = """
 import asyncio
+from importlib.metadata import distributions
 from pathlib import Path
 import vv_llm
+site = Path(vv_llm.__file__).resolve().parents[1]
+installed = {dist.metadata["Name"].lower().replace("_", "-") for dist in distributions(path=[str(site)])}
+assert {"tiktoken", "deepseek-tokenizer", "qwen-tokenizer"}.isdisjoint(installed), installed
 from vv_llm import CompletionStream, AsyncCompletionStream, FinishReason, ResponseMetadata
 from vv_llm.types import FinishReason as TypesFinishReason, ChatCompletionDeltaMessage
 from vv_llm.contract import CONTRACT_VERSION, CONSUMER_LOCK_SHA256, load_catalog, verify_contract

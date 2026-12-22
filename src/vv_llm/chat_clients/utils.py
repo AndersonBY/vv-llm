@@ -7,10 +7,9 @@ import json
 import uuid
 import warnings
 import logging
-from collections import OrderedDict
+from functools import lru_cache
 from math import ceil
 from collections.abc import Iterable
-from threading import RLock
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx2
@@ -20,7 +19,6 @@ if TYPE_CHECKING:
     from ..types.llm_parameters import NotGiven, ToolParam
 
 from ..settings import settings, order_endpoints
-from ..utilities.retry import Retry
 from ..types.enums import BackendType
 from ..types.llm_parameters import (
     VectorVeinMessage,
@@ -29,16 +27,6 @@ from ..types.llm_parameters import (
 from ..types.settings import EndpointOptionDict
 
 
-gpt_35_encoding = None
-gpt_4o_encoding = None
-_encoding_cache_lock = RLock()
-
-# Qwen's factory loads its vocabulary file, so constructing a tokenizer for
-# every count is unnecessarily expensive. Keep only the tokenizer object;
-# tokenized text is deliberately not retained.
-_QWEN_TOKENIZER_CACHE_MAX_SIZE = 1
-_qwen_tokenizer_cache: OrderedDict[str, Any] = OrderedDict()
-_qwen_tokenizer_cache_lock = RLock()
 logger = logging.getLogger(__name__)
 
 
@@ -46,46 +34,18 @@ def _endpoint_choice_enabled(endpoint_choice: str | EndpointOptionDict | dict[st
     return not (isinstance(endpoint_choice, dict) and endpoint_choice.get("enabled") is False)
 
 
-def get_gpt_35_encoding():
-    global gpt_35_encoding
-    with _encoding_cache_lock:
-        if gpt_35_encoding is None:
-            import tiktoken
+def _encoding(model: str):
+    import tiktoken
 
-            gpt_35_encoding = tiktoken.encoding_for_model("gpt-3.5-turbo")
-    return gpt_35_encoding
+    return tiktoken.encoding_for_model(model)
 
 
-def get_gpt_4o_encoding():
-    global gpt_4o_encoding
-    with _encoding_cache_lock:
-        if gpt_4o_encoding is None:
-            import tiktoken
-
-            gpt_4o_encoding = tiktoken.encoding_for_model("gpt-4o")
-    return gpt_4o_encoding
-
-
+@lru_cache(maxsize=1)
 def _get_qwen_tokenizer(model: str):
-    """Return the shared cached Qwen tokenizer instance."""
-    # qwen-tokenizer currently maps every supported model id to the same
-    # bundled vocabulary.  Use one canonical key so aliases do not retain
-    # duplicate tokenizer instances in memory.
-    cache_key = "qwen"
-    with _qwen_tokenizer_cache_lock:
-        tokenizer = _qwen_tokenizer_cache.get(cache_key)
-        if tokenizer is not None:
-            _qwen_tokenizer_cache.move_to_end(cache_key)
-            return tokenizer
+    # Qwen vocabularies vary by model. Retain only the most recent tokenizer.
+    from qwen_tokenizer import get_tokenizer
 
-        from qwen_tokenizer import get_tokenizer
-
-        tokenizer = get_tokenizer(model)
-        _qwen_tokenizer_cache[cache_key] = tokenizer
-        _qwen_tokenizer_cache.move_to_end(cache_key)
-        if len(_qwen_tokenizer_cache) > _QWEN_TOKENIZER_CACHE_MAX_SIZE:
-            _qwen_tokenizer_cache.popitem(last=False)
-        return tokenizer
+    return get_tokenizer(model)
 
 
 class ToolCallContentProcessor:
@@ -152,22 +112,29 @@ def _get_first_enabled_endpoint(backend_setting, settings):
 
 
 def get_token_counts(text: str | dict, model: str = "", use_token_server_first: bool = True) -> int:
+    """Count text on demand. Chat requests never invoke this utility."""
     if use_token_server_first and settings.token_server is not None:
-        base_url = settings.token_server.url if settings.token_server.url is not None else f"http://{settings.token_server.host}:{settings.token_server.port}"
-        _, response = Retry(httpx2.post).args(url=f"{base_url}/count_tokens", json={"text": text, "model": model}, timeout=None).retry_times(5).sleep_time(1).run()
-        if response is not None:
-            try:
-                result = response.json()
-                return result["total_tokens"]
-            except Exception as e:
-                logger.warning("Failed to parse token count response: %s", e)
+        server = settings.token_server
+        base_url = server.url if server.url is not None else f"http://{server.host}:{server.port}"
+        response = httpx2.post(f"{base_url}/count_tokens", json={"text": text, "model": model})
+        response.raise_for_status()
+        return response.json()["total_tokens"]
 
+    try:
+        return _count_tokens(text, model)
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"tiktoken", "deepseek_tokenizer", "qwen_tokenizer"}:
+            raise
+        raise ModuleNotFoundError("Local token counting requires pip install 'vv-llm[tokenizers]'", name=exc.name) from exc
+
+
+def _count_tokens(text: str | dict, model: str) -> int:
     if not isinstance(text, str):
         text = str(text)
     if model == "gpt-3.5-turbo":
-        return len(get_gpt_35_encoding().encode(text))
+        return len(_encoding("gpt-3.5-turbo").encode(text))
     elif model.startswith(("gpt-4o", "o1-", "o3-")):
-        return len(get_gpt_4o_encoding().encode(text))
+        return len(_encoding("gpt-4o").encode(text))
     elif model.startswith(("abab", "MiniMax")):
         backend_setting = settings.get_backend(BackendType.MiniMax).models[model]
         if len(backend_setting.endpoints) == 0:
@@ -186,30 +153,17 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
             ],
         }
 
-        _, response = (
-            Retry(httpx2.post)
-            .args(
-                url=tokenize_url,
-                headers=headers,
-                json=request_body,
-                timeout=None,
-                proxy=endpoint.proxy or None,
-            )
-            .retry_times(5)
-            .sleep_time(10)
-            .run()
-        )
-        if response is None:
-            return 1000
+        response = httpx2.post(tokenize_url, headers=headers, json=request_body, proxy=endpoint.proxy or None)
+        response.raise_for_status()
         result = response.json()
         return result["segments_num"]
     elif model.startswith(("moonshot", "kimi")):
         backend_setting = settings.get_backend(BackendType.Moonshot).models[model]
         if len(backend_setting.endpoints) == 0:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
         endpoint = _get_first_enabled_endpoint(backend_setting, settings)
         if endpoint is None:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
         tokenize_url = f"{endpoint.api_base}/tokenizers/estimate-token-count"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {endpoint.api_key}"}
         request_body = {
@@ -218,30 +172,17 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
                 {"role": "user", "content": text},
             ],
         }
-        _, response = (
-            Retry(httpx2.post)
-            .args(
-                url=tokenize_url,
-                headers=headers,
-                json=request_body,
-                timeout=None,
-                proxy=endpoint.proxy or None,
-            )
-            .retry_times(5)
-            .sleep_time(10)
-            .run()
-        )
-        if response is None:
-            return 1000
+        response = httpx2.post(tokenize_url, headers=headers, json=request_body, proxy=endpoint.proxy or None)
+        response.raise_for_status()
         result = response.json()
         return result["data"]["total_tokens"]
     elif model.startswith("gemini"):
         backend_setting = settings.get_backend(BackendType.Gemini).models[model]
         if len(backend_setting.endpoints) == 0:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
         endpoint = _get_first_enabled_endpoint(backend_setting, settings)
         if endpoint is None:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
 
         api_base = endpoint.api_base.removesuffix("/openai/") if endpoint.api_base else "https://generativelanguage.googleapis.com/v1beta"
         if backend_setting.id.startswith("gemini-3"):
@@ -257,21 +198,8 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
                 ],
             },
         }
-        _, response = (
-            Retry(httpx2.post)
-            .args(
-                base_url,
-                json=request_body,
-                params=params,
-                timeout=None,
-                proxy=endpoint.proxy or None,
-            )
-            .retry_times(5)
-            .sleep_time(10)
-            .run()
-        )
-        if response is None:
-            return 1000
+        response = httpx2.post(base_url, params=params, json=request_body, proxy=endpoint.proxy or None)
+        response.raise_for_status()
         result = response.json()
         return result["totalTokens"]
     elif model.startswith("claude"):
@@ -295,7 +223,7 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
                     client.close()
 
         warnings.warn("Fallback to GPT-4o token counting", stacklevel=2)
-        return len(get_gpt_4o_encoding().encode(text))
+        return len(_encoding("gpt-4o").encode(text))
     elif model.startswith("deepseek"):
         from deepseek_tokenizer import deepseek_tokenizer
 
@@ -306,10 +234,10 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
     elif model.startswith("stepfun"):
         backend_setting = settings.get_backend(BackendType.StepFun).models[model]
         if len(backend_setting.endpoints) == 0:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
         endpoint = _get_first_enabled_endpoint(backend_setting, settings)
         if endpoint is None:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
         tokenize_url = f"{endpoint.api_base}/token/count"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {endpoint.api_key}"}
         request_body = {
@@ -318,30 +246,17 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
                 {"role": "user", "content": text},
             ],
         }
-        _, response = (
-            Retry(httpx2.post)
-            .args(
-                url=tokenize_url,
-                headers=headers,
-                json=request_body,
-                timeout=None,
-                proxy=endpoint.proxy or None,
-            )
-            .retry_times(5)
-            .sleep_time(10)
-            .run()
-        )
-        if response is None:
-            return 1000
+        response = httpx2.post(tokenize_url, headers=headers, json=request_body, proxy=endpoint.proxy or None)
+        response.raise_for_status()
         result = response.json()
         return result["data"]["total_tokens"]
     elif model.startswith("glm"):
         backend_setting = settings.get_backend(BackendType.ZhiPuAI).models[model]
         if len(backend_setting.endpoints) == 0:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
         endpoint = _get_first_enabled_endpoint(backend_setting, settings)
         if endpoint is None:
-            return len(get_gpt_35_encoding().encode(text))
+            return len(_encoding("gpt-3.5-turbo").encode(text))
         if model not in ("glm-4-plus", "glm-4-long", "glm-4-0520", "glm-4-air", "glm-4-flash"):
             model = "glm-4-plus"
         tokenize_url = f"{endpoint.api_base or 'https://open.bigmodel.cn/api/paas/v4'}/tokenizer"
@@ -352,26 +267,12 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
                 {"role": "user", "content": text},
             ],
         }
-        _, response = (
-            Retry(httpx2.post)
-            .args(
-                url=tokenize_url,
-                headers=headers,
-                json=request_body,
-                timeout=None,
-                proxy=endpoint.proxy or None,
-            )
-            .result_check(lambda response: "usage" in response.json())
-            .retry_times(5)
-            .sleep_time(10)
-            .run()
-        )
-        if response is None:
-            return 1000
+        response = httpx2.post(tokenize_url, headers=headers, json=request_body, proxy=endpoint.proxy or None)
+        response.raise_for_status()
         result = response.json()
         return result["usage"]["prompt_tokens"]
     else:
-        return len(get_gpt_4o_encoding().encode(text))
+        return len(_encoding("gpt-4o").encode(text))
 
 
 def calculate_image_tokens(width: int, height: int, model: str = "gpt-4o"):
@@ -433,91 +334,10 @@ def get_message_token_counts(
             tokens += image_count
 
     # 计算 tools tokens
-    if tools:
-        tokens += get_token_counts(str(tools), model)
+    if isinstance(tools, Iterable) and tools:
+        tokens += get_token_counts(str(list(tools)), model)
 
     return tokens
-
-
-def cutoff_messages(
-    messages: list,
-    max_count: int = 16000,
-    backend: BackendType = BackendType.OpenAI,
-    model: str = "",
-) -> list:
-    """
-    给定一个消息列表和最大长度，将消息列表截断到最大长度。
-    如果列表中第一个元素的role是'system'，则始终保留该元素。
-    超过长度时从列表开始处（第二个元素起）依次删除消息，直到总长度小于等于最大长度。
-    如果最后一条消息超过了最大长度，那么将最后一条消息截断到最大长度。
-
-    Args:
-        messages (list): 消息列表，每条消息是一个包含'role'和'content'的字典。
-        max_count (int, optional): 允许的最大长度。默认值为16000。
-
-    Returns:
-        list: 截断后的消息列表。
-    """
-
-    if len(messages) == 0:
-        return messages
-
-    messages_length = 0
-    content_key = "content"
-
-    # 先检查并保留第一条system消息（如果有）
-    system_message = None
-    if messages[0]["role"] == "system":
-        system_message = messages[0]
-        system_message_length = get_token_counts(system_message[content_key], model)
-        if system_message_length > max_count:
-            # 如果第一条system消息超过最大长度，截断它
-            system_message[content_key] = system_message[content_key][-max_count:]
-            return [system_message]
-        else:
-            messages_length += system_message_length
-            messages = messages[1:]  # 移除第一个元素，以处理其余消息
-
-    if system_message:
-        system_message = [system_message]
-    else:
-        system_message = []
-
-    for index, message in enumerate(reversed(messages)):
-        if not message.get(content_key):
-            continue
-        count = 0
-        if isinstance(message[content_key], str):
-            contents = [message[content_key]]
-        elif isinstance(message[content_key], list):
-            contents = message[content_key]
-        else:
-            contents = [str(message[content_key])]
-
-        for content in contents:
-            # TODO: Add non text token counts
-            if isinstance(content, dict) and "text" not in content:
-                continue
-            if isinstance(content, dict):
-                content_text = content["text"]
-            else:
-                content_text = str(content)
-            count += get_token_counts(content_text, model)
-        messages_length += count
-        if messages_length < max_count:
-            continue
-        if index == 0:
-            # 一条消息就超过长度则将该消息内容进行截断，保留该消息最后的一部分
-            content = message[content_key][max_count - messages_length :]
-            return system_message + [
-                {
-                    "role": message["role"],
-                    content_key: content,
-                }
-            ]
-
-        return system_message + messages[-index:]
-    return system_message + messages
 
 
 def format_image_message(

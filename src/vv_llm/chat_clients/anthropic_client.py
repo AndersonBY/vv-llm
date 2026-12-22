@@ -8,7 +8,6 @@ from typing import Any, TYPE_CHECKING, overload, Literal, cast
 import httpx2
 
 from ..types import defaults as defs
-from .utils import cutoff_messages, get_message_token_counts
 from ..types.chat_request import CapabilityPolicy
 from .reasoning import NOT_GIVEN, is_not_given, merge_reasoning_body, resolve_reasoning_effort
 from .base_client import _prepare_model, BaseChatClient, BaseAsyncChatClient
@@ -42,15 +41,14 @@ if TYPE_CHECKING:
 
 def _messages_request(
     *,
-    model: str,
     model_id: str,
     setting: ModelSetting,
     messages: list,
     stream: bool,
-    cutoff: bool,
     temperature: object,
     top_p: object,
     max_tokens: int | None | NotGiven,
+    max_completion_tokens: int | None | NotGiven,
     tools: Iterable[ToolParam] | NotGiven,
     tool_choice: ToolChoice | NotGiven,
     extra_body: dict,
@@ -63,19 +61,20 @@ def _messages_request(
     if messages[0]["role"] == "system":
         extra_body.setdefault("system", messages[0]["content"])
         messages = messages[1:]
-    if cutoff:
-        messages = cutoff_messages(messages, max_count=setting.context_length, backend=BackendType.Anthropic, model=model)
     messages = format_messages_alternate(messages)
     if tools and not is_not_given(tools):
         tools = list(tools)
         extra_body.setdefault("tools", refactor_tool_use_params(tools))
     if not is_not_given(tool_choice):
         extra_body.setdefault("tool_choice", refactor_tool_choice(tool_choice))
-    if not max_tokens:
-        used = get_message_token_counts(messages=messages, tools=tools, model=model, native_multimodal=setting.native_multimodal)
-        max_tokens = max(1, setting.context_length - used)
-        if setting.max_output_tokens is not None:
-            max_tokens = min(max_tokens, setting.max_output_tokens)
+    if max_completion_tokens is not None and not is_not_given(max_completion_tokens):
+        max_tokens = max_completion_tokens
+    if max_tokens is None or is_not_given(max_tokens):
+        max_tokens = extra_body.get("max_tokens", setting.max_output_tokens)
+        if max_tokens is None:
+            raise ValueError(f"Anthropic model {model_id!r} requires max_tokens. Pass max_tokens or configure max_output_tokens.")
+    elif "max_tokens" in extra_body and extra_body["max_tokens"] != max_tokens:
+        raise ValueError("Conflicting max_tokens values")
     for key, value in (("temperature", temperature), ("top_p", top_p)):
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             extra_body.setdefault(key, value)
@@ -397,15 +396,14 @@ class AnthropicChatClient(BaseChatClient):
             body = merge_reasoning_body(body, {"thinking": thinking})
 
         request = _messages_request(
-            model=self.model,
             model_id=model_id,
             setting=self.model_setting,
             messages=messages,
             stream=self.stream,
-            cutoff=not skip_cutoff and self.context_length_control == ContextLengthControlType.Latest,
             temperature=self._temperature,
             top_p=top_p,
             max_tokens=max_tokens,
+            max_completion_tokens=max_completion_tokens,
             tools=tools,
             tool_choice=tool_choice,
             extra_body=body,
@@ -745,15 +743,14 @@ class AsyncAnthropicChatClient(BaseAsyncChatClient):
             body = merge_reasoning_body(body, {"thinking": thinking})
 
         request = _messages_request(
-            model=self.model,
             model_id=model_id,
             setting=self.model_setting,
             messages=messages,
             stream=self.stream,
-            cutoff=not skip_cutoff and self.context_length_control == ContextLengthControlType.Latest,
             temperature=self._temperature,
             top_p=top_p,
             max_tokens=max_tokens,
+            max_completion_tokens=max_completion_tokens,
             tools=tools,
             tool_choice=tool_choice,
             extra_body=body,

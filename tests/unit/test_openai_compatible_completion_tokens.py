@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
 
 import vv_llm.chat_clients.openai_compatible_client as openai_compat_mod
 from vv_llm.chat_clients.openai_client import AsyncOpenAIChatClient, OpenAIChatClient
@@ -120,7 +119,7 @@ def test_sync_explicit_max_tokens_uses_completion_tokens_for_reasoning_model() -
         max_tokens=123,
     )
 
-    assert captured["max_tokens"] is OPENAI_NOT_GIVEN
+    assert "max_tokens" not in captured
     assert captured["max_completion_tokens"] == 123
 
 
@@ -144,7 +143,7 @@ def test_async_explicit_max_tokens_uses_completion_tokens_for_reasoning_model() 
 
     asyncio.run(run())
 
-    assert captured["max_tokens"] is OPENAI_NOT_GIVEN
+    assert "max_tokens" not in captured
     assert captured["max_completion_tokens"] == 123
 
 
@@ -186,7 +185,7 @@ def test_explicit_completion_tokens_take_priority(client_type: str, model: str) 
 
         asyncio.run(run())
 
-    assert captured["max_tokens"] is OPENAI_NOT_GIVEN
+    assert "max_tokens" not in captured
     assert captured["max_completion_tokens"] == 456
 
 
@@ -228,47 +227,4 @@ def test_legacy_model_keeps_max_tokens(client_type: str) -> None:
         asyncio.run(run())
 
     assert captured["max_tokens"] == 123
-    assert captured["max_completion_tokens"] is OPENAI_NOT_GIVEN
-
-
-def test_sync_reasoning_model_auto_budget_uses_completion_tokens() -> None:
-    model = "gpt-5"
-    captured: dict[str, Any] = {}
-
-    def create(**kwargs: Any) -> SimpleNamespace:
-        captured.update(kwargs)
-        return _response()
-
-    client = OpenAIChatClient(model=model, stream=False, settings=_settings(model))
-    _bind_raw_client(client, create, model)
-    client.create_completion(
-        messages=[{"role": "user", "content": "hello"}],
-        stream=False,
-        skip_cutoff=True,
-    )
-
-    assert captured["max_tokens"] is OPENAI_NOT_GIVEN
-    assert captured["max_completion_tokens"] == 1024
-
-
-def test_async_reasoning_model_auto_budget_uses_completion_tokens() -> None:
-    model = "o4-mini"
-    captured: dict[str, Any] = {}
-
-    async def create(**kwargs: Any) -> SimpleNamespace:
-        captured.update(kwargs)
-        return _response()
-
-    async def run() -> None:
-        client = AsyncOpenAIChatClient(model=model, stream=False, settings=_settings(model))
-        _bind_raw_client(client, create, model)
-        await client.create_completion(
-            messages=[{"role": "user", "content": "hello"}],
-            stream=False,
-            skip_cutoff=True,
-        )
-
-    asyncio.run(run())
-
-    assert captured["max_tokens"] is OPENAI_NOT_GIVEN
-    assert captured["max_completion_tokens"] == 1024
+    assert "max_completion_tokens" not in captured

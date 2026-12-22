@@ -123,12 +123,12 @@ class LLMType(str, Enum):
 class ContextLengthControlType(str, Enum):
     """ContextLengthControlType enum class definition."""
 
-    # latest
-    Latest = "latest"
+    Provider = "provider"
+    Latest = "latest"  # Retained to report a migration error for existing callers.
 
     def __repr__(self):
         """Get a string representation."""
         return f'"{self.value}"'
 
 
-CONTEXT_LENGTH_CONTROL: Final = ContextLengthControlType.Latest
+CONTEXT_LENGTH_CONTROL: Final = ContextLengthControlType.Provider

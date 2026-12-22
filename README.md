@@ -375,9 +375,9 @@ medium/xhigh → high and ultra → max. Aliases are not extra selectable intens
 - **Tool calling** — normalized tool/function calling across providers
 - **Multimodal** — text + image inputs where supported
 - **Thinking/reasoning** — access chain-of-thought from Claude, DeepSeek Reasoner, etc.
-- **Token counting** — per-model tokenizers (tiktoken, deepseek-tokenizer, qwen-tokenizer)
+- **Optional token counting** — local tokenizers, provider APIs or a Token Server
 - **Rate limiting** — RPM/TPM controls with memory, Redis, or DiskCache backends
-- **Context length control** — automatic message truncation to fit model limits
+- **Context windows** — the provider checks the full conversation
 - **Prompt caching** — Anthropic prompt caching support
 - **Retry with backoff** — configurable retry logic for transient failures
 - **Versioned middleware** — stable `v1` request, response, and error hooks outside provider adapters
@@ -512,24 +512,39 @@ OpenAI-compatible chat completions report cache reads through `usage.prompt_toke
 
 For generic OpenAI-compatible backends, omitted cache-read fields remain unknown, while an explicit `cached_tokens: 0` is preserved as an observed zero. Moonshot may omit both top-level `cached_tokens` and `prompt_tokens_details` on a cold request; only in that fully omitted case does vv-llm project `prompt_tokens_details.cached_tokens = 0` from the provider contract. Explicit `null` or invalid cache values remain unknown.
 
+## Context windows and output limits
+
+Chat requests preserve the full history during protocol conversion. The SDK does not count tokens, call a Token Server or trim messages before sending. If a provider rejects a request for exceeding its context window, the error reaches the caller. Summarize or trim history in your application, keeping tool calls and results together. The optional TPM limiter still estimates usage independently.
+
+OpenAI-compatible Chat Completions and Responses requests omit the output limit by default. Set `max_tokens` if you need a specific budget. The client maps it to the protocol's output field. Native Anthropic Messages requires `max_tokens` and uses the model's `max_output_tokens` when omitted. For a custom model without that setting, supply `max_tokens` explicitly.
+
+Remove any explicit `context_length_control="latest"` when upgrading. It now raises `ValueError`. Existing `skip_cutoff` arguments are accepted and have no effect.
+
 ## Utilities
 
 ```python
-from vv_llm.chat_clients import format_messages, get_token_counts, get_message_token_counts
+from vv_llm.chat_clients import (
+    format_messages,
+    get_token_counts,
+    get_message_token_counts,
+)
 ```
 
 | Function | Description |
 |---|---|
 | `format_messages` | Normalize multimodal/tool messages across formats |
 | `get_token_counts` | Count tokens for a text string |
-| `get_message_token_counts` | Count tokens for a message list |
+| `get_message_token_counts` | Estimate tokens for a message list, including tools and images |
+
+For local counting, install `vv-llm[tokenizers]`. Requests to a configured Token Server or a provider's counting API can run without local tokenizers. Counting errors propagate to the caller. Use the response's `usage` for actual consumption.
 
 ## Optional Dependencies
 
 ```bash
 pip install 'vv-llm[redis]'      # Redis rate limiting
 pip install 'vv-llm[diskcache]'  # DiskCache rate limiting
-pip install 'vv-llm[server]'     # FastAPI token server
+pip install 'vv-llm[tokenizers]' # Local token counting
+pip install 'vv-llm[server]'     # Token server + local tokenizers
 pip install 'vv-llm[vertex]'     # Google Vertex AI
 pip install 'vv-llm[bedrock]'    # AWS Bedrock
 ```
