@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.14 - 2026-12-22
+
+- Add `qwen4-max` and `qwen4-35b-a3b` through shared contract 1.3.14 (catalog revision 33).
+- Use contract capabilities to select `max_completion_tokens` for OpenAI models.
+
 ## 0.10.13 - 2026-12-17
 
 - Add `gpt-6.3-astra` through shared contract 1.3.13 (catalog revision 31).
