@@ -3,9 +3,7 @@
 from typing import Final
 from typing_extensions import NotRequired, TypedDict
 
-from ..enums import ContextLengthControlType
-
-CONTEXT_LENGTH_CONTROL: Final[ContextLengthControlType] = ContextLengthControlType.Latest
+from ..enums import CONTEXT_LENGTH_CONTROL as CONTEXT_LENGTH_CONTROL
 
 ENDPOINT_CONCURRENT_REQUESTS: Final[int] = 20
 ENDPOINT_RPM: Final[int] = 60

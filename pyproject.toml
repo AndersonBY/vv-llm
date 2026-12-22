@@ -4,7 +4,6 @@ dependencies = [
   "openai>=3.0",
   "tiktoken>=0.7.0",
   "httpx2>=2.7",
-  "anthropic>=1.0",
   "pydantic>=2.8.2",
   "Pillow>=10.4.0",
   "deepseek-tokenizer>=0.1.0",

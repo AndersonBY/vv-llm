@@ -2,7 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from anthropic import Anthropic, AsyncAnthropic
+from unit.test_finish_evidence import server
 
 from vv_llm import CapabilityPolicy, ChatRequest, ChatRequestOptions, FallbackChatClient, FallbackRoute, ModelCapabilities, ProviderRegistry, ScriptedChatClient, ThinkingPreference
 from vv_llm.contract import load_fixture
@@ -83,16 +83,33 @@ def bind(client, protocol, asynchronous, captured, monkeypatch=None):
     create = acapture if asynchronous else capture
     client.endpoint = client.settings.get_endpoint("test")
     client.model_id = "test-model"
-    if protocol == "anthropic":
-        raw_type = AsyncAnthropic if asynchronous else Anthropic
-        raw = raw_type.__new__(raw_type)
-        raw.messages = SimpleNamespace(create=create)
-    else:
-        raw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), responses=SimpleNamespace(create=create, stream=capture))
-    if protocol == "anthropic":
-        monkeypatch.setattr(type(client), "raw_client", property(lambda self: raw))
-    else:
-        client.raw_client = raw
+    client.raw_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), responses=SimpleNamespace(create=create, stream=capture))
+
+
+def anthropic_body(client, asynchronous, options):
+    with server("anthropic", "end_turn", options["stream"]) as (url, requests):
+        client.settings.get_endpoint("test").api_base = url
+
+        async def run():
+            try:
+                result = await client.create_completion(**options)
+                if options["stream"]:
+                    async for _ in result:
+                        pass
+            finally:
+                await client.raw_client.close()
+
+        if asynchronous:
+            asyncio.run(run())
+        else:
+            try:
+                result = client.create_completion(**options)
+                if options["stream"]:
+                    list(result)
+            finally:
+                client.raw_client.close()
+        (body,) = requests
+        return body
 
 
 @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
@@ -102,7 +119,6 @@ def test_all_python_transport_paths_send_effort(protocol, asynchronous, stream, 
     classes = (AnthropicChatClient, AsyncAnthropicChatClient) if protocol == "anthropic" else (OpenAIChatClient, AsyncOpenAIChatClient)
     client = classes[asynchronous](model="test-model", random_endpoint=False, endpoint_id="test", settings=settings(protocol))
     captured = {}
-    bind(client, protocol, asynchronous, captured, monkeypatch)
     kwargs = {
         "messages": [{"role": "user", "content": "hello"}],
         "reasoning_effort": "high",
@@ -111,6 +127,13 @@ def test_all_python_transport_paths_send_effort(protocol, asynchronous, stream, 
         "skip_cutoff": True,
         "max_tokens": 64,
     }
+
+    if protocol == "anthropic":
+        body = anthropic_body(client, asynchronous, kwargs)
+        assert body["output_config"]["effort"] == "high"
+        assert "reasoning_effort" not in body
+        return
+    bind(client, protocol, asynchronous, captured, monkeypatch)
 
     async def run():
         result = await client.create_completion(**kwargs)
@@ -128,8 +151,7 @@ def test_all_python_transport_paths_send_effort(protocol, asynchronous, stream, 
         assert captured["reasoning_effort"] == "high"
         assert "reasoning_effort" not in captured["extra_body"]
     else:
-        container = "reasoning" if protocol == "responses" else "output_config"
-        assert captured["extra_body"][container]["effort"] == "high"
+        assert captured["extra_body"]["reasoning"]["effort"] == "high"
         assert "reasoning_effort" not in captured
 
 
@@ -215,26 +237,13 @@ def test_aliases_are_preserved_on_wire_and_binding_maps_are_replaced():
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-def test_anthropic_thinking_merge_preserves_budget(asynchronous, stream, monkeypatch):
+def test_anthropic_thinking_merge_preserves_budget(asynchronous, stream):
     client_type = AsyncAnthropicChatClient if asynchronous else AnthropicChatClient
     client = client_type(model="test-model", settings=settings("anthropic"))
-    captured = {}
-    bind(client, "anthropic", asynchronous, captured, monkeypatch)
     body = {"thinking": {"budget_tokens": 1024}}
     kwargs = {"messages": [{"role": "user", "content": "hello"}], "thinking": {"type": "enabled"}, "extra_body": body, "max_tokens": 2048, "skip_cutoff": True, "stream": stream}
 
-    async def run():
-        result = await client.create_completion(**kwargs)
-        if stream:
-            await anext(result)
-
-    with pytest.raises(Captured):
-        if asynchronous:
-            asyncio.run(run())
-        else:
-            result = client.create_completion(**kwargs)
-            if stream:
-                next(result)
+    captured = anthropic_body(client, asynchronous, kwargs)
     assert captured["thinking"] == {"type": "enabled", "budget_tokens": 1024}
     assert body == {"thinking": {"budget_tokens": 1024}}
 
@@ -283,7 +292,8 @@ def test_extra_body_cannot_change_the_validated_model(protocol, monkeypatch):
     client_type = AnthropicChatClient if protocol == "anthropic" else OpenAIChatClient
     client = client_type(model="test-model", settings=settings(protocol))
     captured = {}
-    bind(client, protocol, False, captured, monkeypatch)
+    if protocol != "anthropic":
+        bind(client, protocol, False, captured, monkeypatch)
     with pytest.raises(ValueError, match="model"):
         client.create_completion(
             messages=[{"role": "user", "content": "hello"}], extra_body={"model": "other-model"}, max_tokens=64, skip_cutoff=True, capability_policy=CapabilityPolicy.PASSTHROUGH
@@ -437,7 +447,9 @@ def test_gemini_wire_parameters(model, asynchronous, stream, nested):
 def test_gemini_budget_maps_to_level_and_level_alias_conflicts_are_rejected():
     from vv_llm.chat_clients.reasoning import normalize_gemini_body
 
-    assert normalize_gemini_body({"google": {"thinking_config": {"thinking_budget": 0, "include_thoughts": True}}}) == {"google": {"thinking_config": {"include_thoughts": True, "thinking_level": "minimal"}}}
+    assert normalize_gemini_body({"google": {"thinking_config": {"thinking_budget": 0, "include_thoughts": True}}}) == {
+        "google": {"thinking_config": {"include_thoughts": True, "thinking_level": "minimal"}}
+    }
     with pytest.raises(ValueError, match="Conflicting Gemini"):
         normalize_gemini_body({"google": {"thinking_config": {"thinking_level": "low", "thinkingLevel": "high"}}})
     for field in ("thinkingLevel", "thinkingBudget"):
@@ -445,6 +457,7 @@ def test_gemini_budget_maps_to_level_and_level_alias_conflicts_are_rejected():
             resolve_reasoning_effort("high", {"google": {"thinking_config": {field: "high"}}}, "chat", "gemini", "gemini-3.8-flash")
     for model in ("gemini-3.7-flash", "gemini-3.8-flash"):
         from vv_llm.types.defaults import GEMINI_MODELS
+
         capabilities = ModelCapabilities(**GEMINI_MODELS[model]["capabilities"])
         assert capabilities.reasoning_efforts == ["low", "medium", "high"]
         with pytest.raises(ValueError, match="reasoning_effort"):

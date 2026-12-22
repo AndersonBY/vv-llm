@@ -182,91 +182,34 @@ def test_async_default_sdk_client_is_constructed_without_custom_transport(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("backend", "model", "module_name"),
-    [
-        (BackendType.OpenAI, "gpt-test", "vv_llm.chat_clients.openai_compatible_client"),
-        (BackendType.Anthropic, "claude-test", "vv_llm.chat_clients.anthropic_client"),
-    ],
-)
-def test_proxy_endpoint_builds_httpx2_client(
-    backend: BackendType,
-    model: str,
-    module_name: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import importlib
+@pytest.mark.parametrize("backend", [BackendType.OpenAI, BackendType.Anthropic])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_proxy_endpoint_builds_httpx2_client(backend: BackendType, is_async: bool) -> None:
+    from unit.test_finish_evidence import server, settings
 
-    module = importlib.import_module(module_name)
-    captured: dict[str, object] = {}
-    default_name = "DefaultHttpx2Client" if backend is BackendType.OpenAI else "DefaultHttpxClient"
+    with server(backend.value, "stop", False) as (url, requests):
+        config = settings(backend.value, "http://127.0.0.1:1/v1", backend.value)
+        config["endpoints"][0]["proxy"] = url.removesuffix("/v1")
+        messages = [{"role": "user", "content": "hello"}]
 
-    def recording_factory(*args, **kwargs):
-        captured.update(kwargs)
-        return httpx2.Client(*args, **kwargs)
+        async def run() -> None:
+            client = create_async_chat_client(backend, model="test-model", settings=config)
+            try:
+                result = await client.create_completion(messages=messages, max_tokens=16, skip_cutoff=True)
+                assert result.content == "answer"
+            finally:
+                await client.raw_client.close()
 
-    monkeypatch.setattr(module, default_name, recording_factory)
-    settings = _settings("openai" if backend is BackendType.OpenAI else "anthropic", "default")
-    settings["endpoints"][0]["proxy"] = "http://proxy.example.test:8080"
-
-    client = create_chat_client(
-        backend,
-        model=model,
-        random_endpoint=False,
-        endpoint_id=f"{'openai' if backend is BackendType.OpenAI else 'anthropic'}-endpoint",
-        settings=settings,
-    )
-    raw = client.raw_client
-
-    assert raw._client is client.http_client
-    assert captured["proxy"] == "http://proxy.example.test:8080"
-    client.http_client.close()
-
-
-@pytest.mark.parametrize(
-    ("backend", "model", "module_name"),
-    [
-        (BackendType.OpenAI, "gpt-test", "vv_llm.chat_clients.openai_compatible_client"),
-        (BackendType.Anthropic, "claude-test", "vv_llm.chat_clients.anthropic_client"),
-    ],
-)
-def test_async_proxy_endpoint_builds_httpx2_client(
-    backend: BackendType,
-    model: str,
-    module_name: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import importlib
-
-    module = importlib.import_module(module_name)
-    captured: dict[str, object] = {}
-    default_name = "DefaultAsyncHttpx2Client" if backend is BackendType.OpenAI else "DefaultAsyncHttpxClient"
-
-    def recording_factory(*args, **kwargs):
-        captured.update(kwargs)
-        return httpx2.AsyncClient(*args, **kwargs)
-
-    monkeypatch.setattr(module, default_name, recording_factory)
-    settings_backend = "openai" if backend is BackendType.OpenAI else "anthropic"
-    endpoint_type = "default" if backend is BackendType.OpenAI else "anthropic"
-    settings = _settings(settings_backend, endpoint_type)
-    settings["endpoints"][0]["proxy"] = "http://proxy.example.test:8080"
-
-    async def run() -> None:
-        client = create_async_chat_client(
-            backend,
-            model=model,
-            random_endpoint=False,
-            endpoint_id=f"{settings_backend}-endpoint",
-            settings=settings,
-        )
-        raw = client.raw_client
-
-        assert raw._client is client.http_client
-        assert captured["proxy"] == "http://proxy.example.test:8080"
-        await client.http_client.aclose()
-
-    asyncio.run(run())
+        if is_async:
+            asyncio.run(run())
+        else:
+            client = create_chat_client(backend, model="test-model", settings=config)
+            try:
+                result = client.create_completion(messages=messages, max_tokens=16, skip_cutoff=True)
+                assert result.content == "answer"
+            finally:
+                client.raw_client.close()
+        assert len(requests) == 1
 
 
 @pytest.mark.parametrize(

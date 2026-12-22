@@ -1,11 +1,27 @@
 """Reasoning controls shared by the existing provider adapters."""
 
 import re
+import sys
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from typing_extensions import TypeIs
 
-from anthropic._types import NotGiven as AnthropicNotGiven
-from openai._types import NotGiven as OpenAINotGiven
+if TYPE_CHECKING:
+    from ..types.llm_parameters import NOT_GIVEN as NOT_GIVEN, NotGiven
+else:
+    from ..types._anthropic import ANTHROPIC_NOT_GIVEN as NOT_GIVEN
+
+
+def _is_openai_not_given(value: object) -> bool:
+    if "openai" not in sys.modules:
+        return False
+    from openai._types import NotGiven
+
+    return isinstance(value, NotGiven)
+
+
+def is_not_given(value: object) -> TypeIs["NotGiven"]:
+    return value is NOT_GIVEN or _is_openai_not_given(value)
 
 
 def merge_reasoning_body(body: Mapping[str, Any] | None, additions: Mapping[str, Any]) -> dict[str, Any]:
@@ -24,7 +40,7 @@ def resolve_reasoning_effort(effort: Any, body: Mapping[str, Any] | None, protoc
     result = dict(body or {})
     if model is not None and "model" in result and result["model"] != model:
         raise ValueError("Conflicting model values")
-    if effort is not None and not isinstance(effort, (str, AnthropicNotGiven, OpenAINotGiven)):
+    if effort is not None and not isinstance(effort, str) and not is_not_given(effort):
         raise ValueError("reasoning_effort must be a non-empty string")
     effort = effort if isinstance(effort, str) else None
     controls = [effort] if effort is not None else []

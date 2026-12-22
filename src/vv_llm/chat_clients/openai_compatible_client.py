@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 # @Author: Bi Ying
 # @Date:   2024-07-26 14:48:55
 import json
@@ -7,19 +9,9 @@ from collections.abc import Iterable, Mapping
 from typing import Any, TYPE_CHECKING, overload, Literal, cast
 
 import httpx2
-from openai import OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI, DefaultHttpx2Client, DefaultAsyncHttpx2Client
-from openai._types import Headers, Query, Body
-from openai.types.shared_params.metadata import Metadata
-from openai.types.completion_usage import PromptTokensDetails
-from openai.types.chat.completion_create_params import ResponseFormat
-from openai.types.chat.chat_completion_modality import ChatCompletionModality
-from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
-from openai.types.chat.chat_completion_stream_options_param import ChatCompletionStreamOptionsParam
-from openai.types.chat.chat_completion_prediction_content_param import ChatCompletionPredictionContentParam
-from anthropic.types.thinking_config_param import ThinkingConfigParam
 
 from ..types.chat_request import CapabilityPolicy, ModelCapabilities, ThinkingCapability
-from .reasoning import merge_reasoning_body, resolve_reasoning_effort, normalize_gemini_body, uses_gemini_thinking_levels
+from .reasoning import NOT_GIVEN, is_not_given, merge_reasoning_body, resolve_reasoning_effort, normalize_gemini_body, uses_gemini_thinking_levels
 from .base_client import _effective_capabilities, _prepare_model, BaseChatClient, BaseAsyncChatClient
 from .utils import (
     cutoff_messages,
@@ -36,7 +28,7 @@ from .message_normalizer import (
     process_thinking_content,
     strip_reasoning_tags,
 )
-from ..types.response import ResponseMetadata
+from ..types.response import PromptTokensDetails, ResponseMetadata
 from .finish_evidence import (
     CompletionStream,
     AsyncCompletionStream,
@@ -53,19 +45,23 @@ from ..types import defaults as defs
 from ..utilities.gcp_token import get_token_with_cache
 from ..types.enums import ContextLengthControlType, BackendType
 from ..types.llm_parameters import (
-    NotGiven,
-    NOT_GIVEN,
-    OPENAI_NOT_GIVEN,
-    ToolParam,
-    ToolChoice,
-    OpenAINotGiven,
-    AnthropicNotGiven,
     Usage,
     ChatCompletionMessage,
     ChatCompletionDeltaMessage,
 )
 
 if TYPE_CHECKING:
+    from openai import OpenAI, AzureOpenAI
+    from openai._types import Headers, Query, Body
+    from openai.types.shared_params.metadata import Metadata
+    from openai.types.chat.completion_create_params import ResponseFormat
+    from openai.types.chat.chat_completion_modality import ChatCompletionModality
+    from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
+    from openai.types.chat.chat_completion_stream_options_param import ChatCompletionStreamOptionsParam
+    from openai.types.chat.chat_completion_prediction_content_param import ChatCompletionPredictionContentParam
+
+    from ..types._anthropic import ThinkingConfigParam
+    from ..types.llm_parameters import NotGiven, OpenAINotGiven, ToolParam, ToolChoice
     from ..settings import Settings
     from ..types.settings import SettingsDict
 
@@ -130,7 +126,9 @@ def _is_valid_token_count(value: Any) -> bool:
 def _copy_prompt_tokens_details(value: Any) -> PromptTokensDetails | None:
     if isinstance(value, PromptTokensDetails):
         return value.model_copy()
-    if isinstance(value, Mapping):
+    from openai.types.completion_usage import PromptTokensDetails as OpenAIPromptTokensDetails
+
+    if isinstance(value, (Mapping, OpenAIPromptTokensDetails)):
         try:
             return PromptTokensDetails.model_validate(value)
         except ValueError:
@@ -142,12 +140,12 @@ def _merge_thinking_into_extra_body(
     extra_body: Body | None,
     thinking: ThinkingConfigParam | None | NotGiven,
 ) -> Body | None:
-    if thinking is None or isinstance(thinking, (AnthropicNotGiven, OpenAINotGiven)):
+    if thinking is None or is_not_given(thinking):
         return extra_body
 
     merged_extra_body = dict(cast(Mapping[str, Any], extra_body)) if extra_body is not None else {}
     merged_extra_body = merge_reasoning_body(merged_extra_body, {"thinking": thinking})
-    return cast(Body, merged_extra_body)
+    return cast("Body", merged_extra_body)
 
 
 def _cache_creation_tokens(raw_usage: Any, raw_prompt_tokens_details: Any) -> int | None:
@@ -226,7 +224,7 @@ class OpenAICompatibleChatClient(BaseChatClient):
         endpoint_id: str = "",
         http_client: httpx2.Client | None = None,
         backend_name: str | None = None,
-        settings: "Settings | SettingsDict | None" = None,  # Use default settings if not provided
+        settings: Settings | SettingsDict | None = None,  # Use default settings if not provided
     ):
         super().__init__(
             model,
@@ -244,6 +242,8 @@ class OpenAICompatibleChatClient(BaseChatClient):
 
     @cached_property
     def raw_client(self) -> OpenAI | AzureOpenAI:
+        from openai import OpenAI, AzureOpenAI, DefaultHttpx2Client
+
         if self.http_client is not None and not isinstance(self.http_client, httpx2.Client):
             raise TypeError("http_client must be an httpx2.Client; legacy httpx.Client instances are not supported")
         self.endpoint, self.model_id = self._set_endpoint()
@@ -452,24 +452,16 @@ class OpenAICompatibleChatClient(BaseChatClient):
         extra_body: Body | None = None,
         timeout: float | httpx2.Timeout | None | OpenAINotGiven = NOT_GIVEN,
     ):
-        _prepare_model(self, model)
+        endpoint, model_id = _prepare_model(self, model)
         if stream is not None:
             self.stream = stream
-        if isinstance(temperature, AnthropicNotGiven):
-            temperature = NOT_GIVEN
         if temperature is not None:
             self.temperature = temperature
-        if isinstance(top_p, AnthropicNotGiven):
-            top_p = NOT_GIVEN
-        if isinstance(max_tokens, AnthropicNotGiven):
-            max_tokens = NOT_GIVEN
-        if isinstance(stream_options, AnthropicNotGiven):
-            stream_options = NOT_GIVEN
         extra_body = _merge_thinking_into_extra_body(extra_body, thinking)
 
-        effort, extra_body = resolve_reasoning_effort(reasoning_effort, extra_body, "responses" if self.endpoint.response_api else "chat", self.backend_name.value, self.model_id)
+        effort, extra_body = resolve_reasoning_effort(reasoning_effort, extra_body, "responses" if endpoint.response_api else "chat", self.backend_name.value, model_id)
         self.capabilities.validate_reasoning_effort(effort, self.model, capability_policy)
-        if not self.endpoint.response_api:
+        if not endpoint.response_api:
             extra_body.pop("reasoning_effort", None)
             reasoning_effort = effort if effort is not None else NOT_GIVEN
 
@@ -477,7 +469,7 @@ class OpenAICompatibleChatClient(BaseChatClient):
         self.model_setting = self.backend_settings.models[self.model]
         if self.model_id is None:
             self.model_id = self.model_setting.id
-        request_temperature = self.temperature
+        request_temperature = self._temperature
         if uses_gemini_thinking_levels(self.model_id):
             request_temperature = top_p = NOT_GIVEN
             extra_body = normalize_gemini_body(extra_body)
@@ -503,7 +495,9 @@ class OpenAICompatibleChatClient(BaseChatClient):
 
         if tools:
             if self.model_setting.function_call_available:
-                tools_params = {"tools": tools, "tool_choice": tool_choice}
+                tools_params = {"tools": tools}
+                if not is_not_given(tool_choice):
+                    tools_params["tool_choice"] = tool_choice
             else:
                 tools_str = json.dumps(tools, ensure_ascii=False, indent=None)
                 additional_system_prompt = generate_tool_use_system_prompt(tools=tools_str)
@@ -531,7 +525,7 @@ class OpenAICompatibleChatClient(BaseChatClient):
             capabilities=_effective_capabilities(self) if self.backend_name is BackendType.OpenAI else None,
             backend_name=self.backend_name,
         ):
-            if max_completion_tokens is NOT_GIVEN:
+            if is_not_given(max_completion_tokens) and not is_not_given(max_tokens):
                 max_completion_tokens = max_tokens
             max_tokens = NOT_GIVEN
 
@@ -549,9 +543,9 @@ class OpenAICompatibleChatClient(BaseChatClient):
             response_input = messages_for_response_api(messages)
             # Compute max_output_tokens for Responses API
             req_max_output_tokens = None
-            if max_completion_tokens is not NOT_GIVEN and max_completion_tokens is not None:
+            if max_completion_tokens is not None and not is_not_given(max_completion_tokens):
                 req_max_output_tokens = cast(int, max_completion_tokens)
-            elif max_tokens is not NOT_GIVEN and max_tokens is not None:
+            elif max_tokens is not None and not is_not_given(max_tokens):
                 req_max_output_tokens = cast(int, max_tokens)
 
             if tools_params.get("tools", []):
@@ -563,8 +557,8 @@ class OpenAICompatibleChatClient(BaseChatClient):
                     stream_ctx = raw_client.responses.stream(
                         model=model_id,
                         input=response_input,
-                        temperature=None if request_temperature is NOT_GIVEN else request_temperature,
-                        top_p=None if top_p is NOT_GIVEN else top_p,
+                        temperature=None if is_not_given(request_temperature) else request_temperature,
+                        top_p=None if is_not_given(top_p) else top_p,
                         max_output_tokens=req_max_output_tokens,
                         extra_body=extra_body,
                         **tools_params,
@@ -594,8 +588,8 @@ class OpenAICompatibleChatClient(BaseChatClient):
                 response = raw_client.responses.create(
                     model=model_id,
                     input=response_input,
-                    temperature=None if request_temperature is NOT_GIVEN else request_temperature,
-                    top_p=None if top_p is NOT_GIVEN else top_p,
+                    temperature=None if is_not_given(request_temperature) else request_temperature,
+                    top_p=None if is_not_given(top_p) else top_p,
                     max_output_tokens=req_max_output_tokens,
                     extra_body=extra_body,
                     **tools_params,
@@ -627,40 +621,41 @@ class OpenAICompatibleChatClient(BaseChatClient):
                 }
                 return ChatCompletionMessage(**cast(dict[str, Any], result), metadata=evidence)
 
+        from openai import NOT_GIVEN as sdk_default
+
+        options = {
+            "temperature": request_temperature,
+            "max_tokens": max_tokens,
+            "top_p": top_p,
+            "audio": audio,
+            "frequency_penalty": frequency_penalty,
+            "logit_bias": logit_bias,
+            "logprobs": logprobs,
+            "max_completion_tokens": max_completion_tokens,
+            "metadata": metadata,
+            "modalities": modalities,
+            "n": n,
+            "parallel_tool_calls": parallel_tool_calls,
+            "prediction": prediction,
+            "presence_penalty": presence_penalty,
+            "reasoning_effort": reasoning_effort,
+            "seed": seed,
+            "service_tier": service_tier,
+            "stop": stop,
+            "store": store,
+            "top_logprobs": top_logprobs,
+            "user": user,
+            "extra_headers": extra_headers,
+            "extra_query": extra_query,
+            "extra_body": extra_body,
+            "timeout": timeout,
+            "stream_options": stream_options,
+            "response_format": response_format if response_format and self.model_setting.response_format_available else NOT_GIVEN,
+            **tools_params,
+        }
+        options = {key: sdk_default if is_not_given(value) else value for key, value in options.items()}
         if self.stream:
-            stream_response = raw_client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                stream=True,
-                temperature=request_temperature,
-                max_tokens=max_tokens,
-                top_p=top_p,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                n=n,
-                parallel_tool_calls=parallel_tool_calls,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                top_logprobs=top_logprobs,
-                user=user,
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-                stream_options=stream_options,
-                response_format=response_format if response_format and self.model_setting.response_format_available else OPENAI_NOT_GIVEN,
-                **tools_params,
-            )
+            stream_response = raw_client.chat.completions.create(model=model_id, messages=messages, stream=True, **options)
 
             observe_openai_done(stream_response, evidence)
 
@@ -670,8 +665,6 @@ class OpenAICompatibleChatClient(BaseChatClient):
                 usage = None
                 buffer = ""
                 in_reasoning = False
-                accumulated_reasoning = []
-                accumulated_content = []
 
                 for chunk in stream_response:
                     observe_chat_chunk(evidence, chunk)
@@ -713,7 +706,6 @@ class OpenAICompatibleChatClient(BaseChatClient):
                         _, delta_reasoning, in_reasoning = process_reasoning_content(delta_reasoning_raw, in_reasoning, start_tag, end_tag)
                         has_reasoning_output = False
                         if delta_reasoning:
-                            accumulated_reasoning.append(delta_reasoning)
                             message["reasoning_content"] = delta_reasoning
                             if not delta_content:
                                 message["content"] = ""
@@ -724,7 +716,6 @@ class OpenAICompatibleChatClient(BaseChatClient):
                                 # Gemini-3 thought content via extra_content, treat as reasoning directly
                                 _, current_reasoning_content, in_reasoning = process_reasoning_content(delta_content, in_reasoning, start_tag, end_tag)
                                 if current_reasoning_content:
-                                    accumulated_reasoning.append(current_reasoning_content)
                                     message["reasoning_content"] = current_reasoning_content
                                     has_reasoning_output = True
                                 else:
@@ -735,12 +726,6 @@ class OpenAICompatibleChatClient(BaseChatClient):
 
                                 # 处理缓冲区中的内容，提取思考标签
                                 buffer, current_output_content, current_reasoning_content, in_reasoning = process_thinking_content(buffer, in_reasoning, start_tag, end_tag)
-
-                                # 累积内容
-                                if current_output_content:
-                                    accumulated_content.append(current_output_content)
-                                if current_reasoning_content:
-                                    accumulated_reasoning.append(current_reasoning_content)
 
                                 # 只要有内容变化就产生 delta
                                 if current_output_content or current_reasoning_content:
@@ -774,7 +759,6 @@ class OpenAICompatibleChatClient(BaseChatClient):
                         has_reasoning_output = False
                         yielded = False
                         if delta_reasoning:
-                            accumulated_reasoning.append(delta_reasoning)
                             message["reasoning_content"] = delta_reasoning
                             if not delta_content:
                                 message["content"] = ""
@@ -787,7 +771,6 @@ class OpenAICompatibleChatClient(BaseChatClient):
                                 # Gemini-3 thought content via extra_content, treat as reasoning directly
                                 _, current_reasoning_content, in_reasoning = process_reasoning_content(delta_content, in_reasoning, start_tag, end_tag)
                                 if current_reasoning_content:
-                                    accumulated_reasoning.append(current_reasoning_content)
                                     message["reasoning_content"] = current_reasoning_content
                                     has_reasoning_output = True
                                 else:
@@ -800,11 +783,7 @@ class OpenAICompatibleChatClient(BaseChatClient):
                                 # 处理缓冲区中的内容，提取思考标签
                                 buffer, current_output_content, current_reasoning_content, in_reasoning = process_thinking_content(buffer, in_reasoning, start_tag, end_tag)
 
-                                # 累积内容
-                                if current_output_content:
-                                    accumulated_content.append(current_output_content)
                                 if current_reasoning_content:
-                                    accumulated_reasoning.append(current_reasoning_content)
                                     has_reasoning_output = True
 
                                 # 只要有内容变化就产生 delta
@@ -836,65 +815,12 @@ class OpenAICompatibleChatClient(BaseChatClient):
                                     # 有 reasoning_content，但内容处理后没有产生输出（如仅包含结束标签）
                                     yield ChatCompletionDeltaMessage(**message, usage=usage)
 
-                # 处理最后剩余的缓冲区内容
-                if buffer:
-                    if in_reasoning:
-                        accumulated_reasoning.append(buffer)
-                    else:
-                        accumulated_content.append(buffer)
-
-                    final_message: dict[str, Any] = {}
-                    if accumulated_content:
-                        final_content = "".join(accumulated_content)
-                        if final_content.strip():  # 只有当内容非空时才输出
-                            final_message["content"] = final_content
-
-                    if accumulated_reasoning:
-                        final_reasoning = "".join(accumulated_reasoning)
-                        if final_reasoning.strip():  # 只有当推理内容非空时才输出
-                            final_message["reasoning_content"] = final_reasoning
-
-                    if final_message:
-                        yield ChatCompletionDeltaMessage(**final_message, usage=usage)
-
                 if result:
                     yield ChatCompletionDeltaMessage(**result, usage=usage)
 
             return CompletionStream(generator(), evidence)
         else:
-            response = raw_client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                stream=False,
-                temperature=request_temperature,
-                max_tokens=max_tokens,
-                top_p=top_p,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                n=n,
-                parallel_tool_calls=parallel_tool_calls,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                top_logprobs=top_logprobs,
-                user=user,
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-                stream_options=stream_options,
-                response_format=response_format if response_format and self.model_setting.response_format_available else OPENAI_NOT_GIVEN,
-                **tools_params,
-            )
+            response = raw_client.chat.completions.create(model=model_id, messages=messages, stream=False, **options)
 
             if not response.choices:
                 raise ValueError(f"No response choices: {response}")
@@ -954,7 +880,7 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
         endpoint_id: str = "",
         http_client: httpx2.AsyncClient | None = None,
         backend_name: str | None = None,
-        settings: "Settings | SettingsDict | None" = None,  # Use default settings if not provided
+        settings: Settings | SettingsDict | None = None,  # Use default settings if not provided
     ):
         super().__init__(
             model,
@@ -972,6 +898,8 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
 
     @cached_property
     def raw_client(self):
+        from openai import AsyncOpenAI, AsyncAzureOpenAI, DefaultAsyncHttpx2Client
+
         if self.http_client is not None and not isinstance(self.http_client, httpx2.AsyncClient):
             raise TypeError("http_client must be an httpx2.AsyncClient; legacy httpx.AsyncClient instances are not supported")
         self.endpoint, self.model_id = self._set_endpoint()
@@ -1180,24 +1108,16 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
         extra_body: Body | None = None,
         timeout: float | httpx2.Timeout | None | OpenAINotGiven = NOT_GIVEN,
     ) -> ChatCompletionMessage | AsyncCompletionStream:
-        _prepare_model(self, model)
+        endpoint, model_id = _prepare_model(self, model)
         if stream is not None:
             self.stream = stream
-        if isinstance(temperature, AnthropicNotGiven):
-            temperature = NOT_GIVEN
         if temperature is not None:
             self.temperature = temperature
-        if isinstance(top_p, AnthropicNotGiven):
-            top_p = NOT_GIVEN
-        if isinstance(max_tokens, AnthropicNotGiven):
-            max_tokens = NOT_GIVEN
-        if isinstance(stream_options, AnthropicNotGiven):
-            stream_options = NOT_GIVEN
         extra_body = _merge_thinking_into_extra_body(extra_body, thinking)
 
-        effort, extra_body = resolve_reasoning_effort(reasoning_effort, extra_body, "responses" if self.endpoint.response_api else "chat", self.backend_name.value, self.model_id)
+        effort, extra_body = resolve_reasoning_effort(reasoning_effort, extra_body, "responses" if endpoint.response_api else "chat", self.backend_name.value, model_id)
         self.capabilities.validate_reasoning_effort(effort, self.model, capability_policy)
-        if not self.endpoint.response_api:
+        if not endpoint.response_api:
             extra_body.pop("reasoning_effort", None)
             reasoning_effort = effort if effort is not None else NOT_GIVEN
 
@@ -1205,7 +1125,7 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
         self.model_setting = self.backend_settings.models[self.model]
         if self.model_id is None:
             self.model_id = self.model_setting.id
-        request_temperature = self.temperature
+        request_temperature = self._temperature
         if uses_gemini_thinking_levels(self.model_id):
             request_temperature = top_p = NOT_GIVEN
             extra_body = normalize_gemini_body(extra_body)
@@ -1231,7 +1151,9 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
 
         if tools:
             if self.model_setting.function_call_available:
-                tools_params = {"tools": tools, "tool_choice": tool_choice}
+                tools_params = {"tools": tools}
+                if not is_not_given(tool_choice):
+                    tools_params["tool_choice"] = tool_choice
             else:
                 tools_str = json.dumps(tools, ensure_ascii=False, indent=None)
                 additional_system_prompt = generate_tool_use_system_prompt(tools=tools_str)
@@ -1259,7 +1181,7 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
             capabilities=_effective_capabilities(self) if self.backend_name is BackendType.OpenAI else None,
             backend_name=self.backend_name,
         ):
-            if max_completion_tokens is NOT_GIVEN:
+            if is_not_given(max_completion_tokens) and not is_not_given(max_tokens):
                 max_completion_tokens = max_tokens
             max_tokens = NOT_GIVEN
 
@@ -1276,9 +1198,9 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
         if endpoint.response_api:
             response_input = messages_for_response_api(messages)
             req_max_output_tokens = None
-            if max_completion_tokens is not NOT_GIVEN and max_completion_tokens is not None:
+            if max_completion_tokens is not None and not is_not_given(max_completion_tokens):
                 req_max_output_tokens = cast(int, max_completion_tokens)
-            elif max_tokens is not NOT_GIVEN and max_tokens is not None:
+            elif max_tokens is not None and not is_not_given(max_tokens):
                 req_max_output_tokens = cast(int, max_tokens)
 
             if tools_params.get("tools", []):
@@ -1296,8 +1218,8 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                         async with raw_client.responses.stream(
                             model=model_id,
                             input=response_input,
-                            temperature=None if request_temperature is NOT_GIVEN else request_temperature,
-                            top_p=None if top_p is NOT_GIVEN else top_p,
+                            temperature=None if is_not_given(request_temperature) else request_temperature,
+                            top_p=None if is_not_given(top_p) else top_p,
                             max_output_tokens=req_max_output_tokens,
                             extra_body=extra_body,
                             **tools_params,
@@ -1326,8 +1248,8 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                 response = await raw_client.responses.create(
                     model=model_id,
                     input=response_input,
-                    temperature=None if request_temperature is NOT_GIVEN else request_temperature,
-                    top_p=None if top_p is NOT_GIVEN else top_p,
+                    temperature=None if is_not_given(request_temperature) else request_temperature,
+                    top_p=None if is_not_given(top_p) else top_p,
                     max_output_tokens=req_max_output_tokens,
                     extra_body=extra_body,
                     **tools_params,
@@ -1358,40 +1280,41 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                 }
                 return ChatCompletionMessage(**cast(dict[str, Any], result), metadata=evidence)
 
+        from openai import NOT_GIVEN as sdk_default
+
+        options = {
+            "temperature": request_temperature,
+            "max_tokens": max_tokens,
+            "top_p": top_p,
+            "audio": audio,
+            "frequency_penalty": frequency_penalty,
+            "logit_bias": logit_bias,
+            "logprobs": logprobs,
+            "max_completion_tokens": max_completion_tokens,
+            "metadata": metadata,
+            "modalities": modalities,
+            "n": n,
+            "parallel_tool_calls": parallel_tool_calls,
+            "prediction": prediction,
+            "presence_penalty": presence_penalty,
+            "reasoning_effort": reasoning_effort,
+            "seed": seed,
+            "service_tier": service_tier,
+            "stop": stop,
+            "store": store,
+            "top_logprobs": top_logprobs,
+            "user": user,
+            "extra_headers": extra_headers,
+            "extra_query": extra_query,
+            "extra_body": extra_body,
+            "timeout": timeout,
+            "stream_options": stream_options,
+            "response_format": response_format if response_format and self.model_setting.response_format_available else NOT_GIVEN,
+            **tools_params,
+        }
+        options = {key: sdk_default if is_not_given(value) else value for key, value in options.items()}
         if self.stream:
-            stream_response = await raw_client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                stream=self.stream,
-                temperature=request_temperature,
-                max_tokens=max_tokens,
-                top_p=top_p,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                n=n,
-                parallel_tool_calls=parallel_tool_calls,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                top_logprobs=top_logprobs,
-                user=user,
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-                stream_options=stream_options,
-                response_format=response_format if response_format and self.model_setting.response_format_available else OPENAI_NOT_GIVEN,
-                **tools_params,
-            )
+            stream_response = await raw_client.chat.completions.create(model=model_id, messages=messages, stream=True, **options)
 
             observe_openai_done(stream_response, evidence)
 
@@ -1401,8 +1324,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                 usage = None
                 buffer = ""
                 in_reasoning = False
-                accumulated_reasoning = []
-                accumulated_content = []
 
                 try:
                     async for chunk in stream_response:
@@ -1445,7 +1366,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                             _, delta_reasoning, in_reasoning = process_reasoning_content(delta_reasoning_raw, in_reasoning, start_tag, end_tag)
                             has_reasoning_output = False
                             if delta_reasoning:
-                                accumulated_reasoning.append(delta_reasoning)
                                 message["reasoning_content"] = delta_reasoning
                                 if not delta_content:
                                     message["content"] = ""
@@ -1456,7 +1376,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                                     # Gemini-3 thought content via extra_content, treat as reasoning directly
                                     _, current_reasoning_content, in_reasoning = process_reasoning_content(delta_content, in_reasoning, start_tag, end_tag)
                                     if current_reasoning_content:
-                                        accumulated_reasoning.append(current_reasoning_content)
                                         message["reasoning_content"] = current_reasoning_content
                                         has_reasoning_output = True
                                     else:
@@ -1467,12 +1386,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
 
                                     # 处理缓冲区中的内容，提取思考标签
                                     buffer, current_output_content, current_reasoning_content, in_reasoning = process_thinking_content(buffer, in_reasoning, start_tag, end_tag)
-
-                                    # 累积内容
-                                    if current_output_content:
-                                        accumulated_content.append(current_output_content)
-                                    if current_reasoning_content:
-                                        accumulated_reasoning.append(current_reasoning_content)
 
                                     # 只要有内容变化就产生 delta
                                     if current_output_content or current_reasoning_content:
@@ -1506,7 +1419,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                             has_reasoning_output = False
                             yielded = False
                             if delta_reasoning:
-                                accumulated_reasoning.append(delta_reasoning)
                                 message["reasoning_content"] = delta_reasoning
                                 if not delta_content:
                                     message["content"] = ""
@@ -1519,7 +1431,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                                     # Gemini-3 thought content via extra_content, treat as reasoning directly
                                     _, current_reasoning_content, in_reasoning = process_reasoning_content(delta_content, in_reasoning, start_tag, end_tag)
                                     if current_reasoning_content:
-                                        accumulated_reasoning.append(current_reasoning_content)
                                         message["reasoning_content"] = current_reasoning_content
                                         has_reasoning_output = True
                                     else:
@@ -1532,11 +1443,7 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                                     # 处理缓冲区中的内容，提取思考标签
                                     buffer, current_output_content, current_reasoning_content, in_reasoning = process_thinking_content(buffer, in_reasoning, start_tag, end_tag)
 
-                                    # 累积内容
-                                    if current_output_content:
-                                        accumulated_content.append(current_output_content)
                                     if current_reasoning_content:
-                                        accumulated_reasoning.append(current_reasoning_content)
                                         has_reasoning_output = True
 
                                     # 只要有内容变化就产生 delta
@@ -1568,27 +1475,6 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
                                         # 有 reasoning_content，但内容处理后没有产生输出（如仅包含结束标签）
                                         yield ChatCompletionDeltaMessage(**message, usage=usage)
 
-                    # 处理最后剩余的缓冲区内容
-                    if buffer:
-                        if in_reasoning:
-                            accumulated_reasoning.append(buffer)
-                        else:
-                            accumulated_content.append(buffer)
-
-                        final_message: dict[str, Any] = {}
-                        if accumulated_content:
-                            final_content = "".join(accumulated_content)
-                            if final_content.strip():  # 只有当内容非空时才输出
-                                final_message["content"] = final_content
-
-                        if accumulated_reasoning:
-                            final_reasoning = "".join(accumulated_reasoning)
-                            if final_reasoning.strip():  # 只有当推理内容非空时才输出
-                                final_message["reasoning_content"] = final_reasoning
-
-                        if final_message:
-                            yield ChatCompletionDeltaMessage(**final_message, usage=usage)
-
                     if result:
                         yield ChatCompletionDeltaMessage(**result, usage=usage)
                 finally:
@@ -1598,39 +1484,7 @@ class AsyncOpenAICompatibleChatClient(BaseAsyncChatClient):
 
             return AsyncCompletionStream(_generator(), evidence)
         else:
-            response = await raw_client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                stream=self.stream,
-                temperature=request_temperature,
-                max_tokens=max_tokens,
-                top_p=top_p,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                n=n,
-                parallel_tool_calls=parallel_tool_calls,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                top_logprobs=top_logprobs,
-                user=user,
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-                stream_options=stream_options,
-                response_format=response_format if response_format and self.model_setting.response_format_available else OPENAI_NOT_GIVEN,
-                **tools_params,
-            )
+            response = await raw_client.chat.completions.create(model=model_id, messages=messages, stream=False, **options)
 
             if not response.choices:
                 raise ValueError(f"No response choices: {response}")

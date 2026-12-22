@@ -153,7 +153,7 @@ def test_other_terminal_signals_survive_degradation(monkeypatch, signal, before)
         if signal == "finish_reason":
             evidence.observe_chat_chunk(metadata, SimpleNamespace(choices=[SimpleNamespace(index=0, finish_reason="stop", delta=SimpleNamespace(refusal=None))]))
         elif signal == "message_stop":
-            evidence.observe_anthropic_event(metadata, SimpleNamespace(type=signal))
+            evidence.observe_anthropic_event(metadata, {"type": signal})
         else:
             evidence.observe_response_event(metadata, SimpleNamespace(type=signal, response=None), {})
 

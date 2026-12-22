@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import math
+import sys
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx2
-from anthropic import APIConnectionError as AnthropicAPIConnectionError
-from anthropic import APIStatusError as AnthropicAPIStatusError
-from anthropic import APITimeoutError as AnthropicAPITimeoutError
-from openai import APIConnectionError, APIStatusError, APITimeoutError
+from .._lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from openai import APIConnectionError, APIStatusError
+
+__getattr__, __dir__ = lazy_exports(__name__, {"APIConnectionError": "openai", "APIStatusError": "openai", "APITimeoutError": "openai"})
 
 
 class ErrorKind(str, Enum):
@@ -73,50 +75,38 @@ def classify_exception(
     if isinstance(exception, VvLlmError):
         return exception
 
-    if isinstance(exception, (APITimeoutError, AnthropicAPITimeoutError, httpx2.TimeoutException)):
-        return VvLlmError(
-            str(exception),
-            kind=ErrorKind.TIMEOUT,
-            provider=provider,
-            model=model,
-            source=exception,
-        )
-    if isinstance(exception, (APIConnectionError, AnthropicAPIConnectionError, httpx2.NetworkError)):
-        return VvLlmError(
-            str(exception),
-            kind=ErrorKind.NETWORK,
-            provider=provider,
-            model=model,
-            source=exception,
-        )
-    if isinstance(exception, (APIStatusError, AnthropicAPIStatusError)):
-        status_code = int(exception.status_code)
-        body = getattr(exception, "body", None)
-        provider_code = _provider_code(body)
-        return VvLlmError(
-            str(exception),
-            kind=_status_error_kind(status_code, provider_code, str(exception)),
-            provider=provider,
-            model=model,
-            status_code=status_code,
-            provider_code=provider_code,
-            retry_after=_retry_after(getattr(exception, "response", None)),
-            request_id=getattr(exception, "request_id", None),
-            source=exception,
-        )
-    if isinstance(exception, (ValueError, TypeError)):
-        return VvLlmError(
-            str(exception),
-            kind=ErrorKind.INVALID_REQUEST,
-            provider=provider,
-            model=model,
-            source=exception,
-        )
+    # Only an already loaded transport can have raised the exception.
+    if "openai" in sys.modules:
+        import openai
+
+        if isinstance(exception, openai.APIStatusError):
+            return _status_error(exception, provider, model)
+        if isinstance(exception, openai.APIConnectionError):
+            kind = ErrorKind.TIMEOUT if isinstance(exception, openai.APITimeoutError) else ErrorKind.NETWORK
+            return VvLlmError(str(exception), kind=kind, provider=provider, model=model, source=exception)
+    if "httpx2" in sys.modules:
+        import httpx2
+
+        if isinstance(exception, (httpx2.TimeoutException, httpx2.NetworkError)):
+            kind = ErrorKind.TIMEOUT if isinstance(exception, httpx2.TimeoutException) else ErrorKind.NETWORK
+            return VvLlmError(str(exception), kind=kind, provider=provider, model=model, source=exception)
+
+    kind = ErrorKind.INVALID_REQUEST if isinstance(exception, (ValueError, TypeError)) else ErrorKind.UNKNOWN
+    return VvLlmError(str(exception), kind=kind, provider=provider, model=model, source=exception)
+
+
+def _status_error(exception: APIStatusError, provider: str | None, model: str | None) -> VvLlmError:
+    status_code = int(exception.status_code)
+    provider_code = _provider_code(exception.body)
     return VvLlmError(
         str(exception),
-        kind=ErrorKind.UNKNOWN,
+        kind=_status_error_kind(status_code, provider_code, str(exception)),
         provider=provider,
         model=model,
+        status_code=status_code,
+        provider_code=provider_code,
+        retry_after=_retry_after(exception.response),
+        request_id=exception.request_id,
         source=exception,
     )
 

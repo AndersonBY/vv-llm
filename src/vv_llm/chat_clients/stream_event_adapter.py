@@ -1,20 +1,7 @@
 import json
 from typing import Any, cast
 
-from anthropic.types import (
-    RawContentBlockDeltaEvent,
-    RawContentBlockStartEvent,
-    RawContentBlockStopEvent,
-    RawMessageDeltaEvent,
-    RawMessageStartEvent,
-    RawMessageStopEvent,
-    TextBlock,
-    ThinkingBlock,
-    ToolUseBlock,
-)
-from openai.types.completion_usage import PromptTokensDetails
-
-from ..types.llm_parameters import ChatCompletionDeltaMessage, ChatCompletionMessage, Usage
+from ..types.response import ChatCompletionDeltaMessage, ChatCompletionMessage, PromptTokensDetails, Usage
 from .tool_call_parser import refactor_tool_calls
 
 
@@ -61,12 +48,12 @@ def _response_tool_call_delta(
 def _response_tool_call_remainder(tool_call: dict[str, Any], full_arguments: str | None) -> str:
     """Return the arguments that were not streamed incrementally."""
 
-    streamed = tool_call.get("arguments") or ""
     full = full_arguments or ""
+    streamed = "".join(tool_call["arguments"])
     if not full or full == streamed:
         return ""
     remainder = full[len(streamed) :] if streamed and full.startswith(streamed) else full
-    tool_call["arguments"] = streamed + remainder
+    tool_call["arguments"] = [streamed + remainder]
     return remainder
 
 
@@ -114,7 +101,7 @@ def adapt_response_api_stream_event(event: Any, final_tool_calls: dict[int, dict
             tool_call = final_tool_calls[output_index] = {
                 "id": _response_tool_call_id(item),
                 "name": item.name,
-                "arguments": getattr(item, "arguments", None) or "",
+                "arguments": [getattr(item, "arguments", None) or ""],
                 "extra_content": getattr(item, "extra_content", None),
                 "started": False,
             }
@@ -122,7 +109,7 @@ def adapt_response_api_stream_event(event: Any, final_tool_calls: dict[int, dict
                 _response_tool_call_delta(
                     output_index,
                     tool_call,
-                    tool_call["arguments"],
+                    tool_call["arguments"][0],
                     include_header=True,
                 )
             ], None
@@ -132,8 +119,8 @@ def adapt_response_api_stream_event(event: Any, final_tool_calls: dict[int, dict
         output_index = event.output_index
         delta = event.delta
         if output_index is not None and delta is not None:
-            tool_call = final_tool_calls.setdefault(output_index, {"id": None, "name": None, "arguments": "", "extra_content": None, "started": False})
-            tool_call["arguments"] += delta
+            tool_call = final_tool_calls.setdefault(output_index, {"id": None, "name": None, "arguments": [], "extra_content": None, "started": False})
+            tool_call["arguments"].append(delta)
             return [
                 _response_tool_call_delta(
                     output_index,
@@ -147,7 +134,7 @@ def adapt_response_api_stream_event(event: Any, final_tool_calls: dict[int, dict
     if event_type == "response.function_call_arguments.done":
         output_index = event.output_index
         if output_index is not None:
-            tool_call = final_tool_calls.setdefault(output_index, {"id": None, "name": None, "arguments": "", "extra_content": None, "started": False})
+            tool_call = final_tool_calls.setdefault(output_index, {"id": None, "name": None, "arguments": [], "extra_content": None, "started": False})
             raw_content = _gemini3_tool_call_raw_content(tool_call) if is_gemini3 else None
             remainder = _response_tool_call_remainder(tool_call, getattr(event, "arguments", None))
             if remainder:
@@ -173,7 +160,7 @@ def adapt_response_api_stream_event(event: Any, final_tool_calls: dict[int, dict
                 {
                     "id": _response_tool_call_id(item),
                     "name": item.name,
-                    "arguments": "",
+                    "arguments": [],
                     "extra_content": getattr(item, "extra_content", None),
                     "started": False,
                 },
@@ -200,169 +187,132 @@ def adapt_response_api_stream_event(event: Any, final_tool_calls: dict[int, dict
     return [], None
 
 
-def init_anthropic_stream_state() -> dict[str, Any]:
+def init_anthropic_stream_state(*, capture_raw: bool = True) -> dict:
+    # Chat clients forward deltas directly. Only callers inspecting the assembled
+    # provider blocks need a second copy of the output.
+    if not capture_raw:
+        return {"usage": {}, "tool_calls": {}}
     return {
         "content": "",
         "reasoning_content": "",
         "usage": {},
         "tool_calls": {},
-        "tool_use_blocks": {},
+        "blocks": {},
+        "arguments": {},
         "raw_content": [],
     }
 
 
-def _last_raw_content(stream_state: dict[str, Any], block_type: str) -> dict[str, Any] | None:
-    for i in range(len(stream_state["raw_content"]) - 1, -1, -1):
-        item = stream_state["raw_content"][i]
-        if item["type"] == block_type:
-            return cast(dict[str, Any], item)
-    return None
+def _block(block: dict) -> dict:
+    # Preserve the normalized public shape of optional fields in raw_content.
+    if block["type"] == "text":
+        return {"citations": None, **block}
+    if block["type"] == "tool_use":
+        return {"caller": None, "toolset_name": None, **block}
+    return block.copy()
 
 
-def adapt_anthropic_stream_event(chunk: Any, stream_state: dict[str, Any]) -> ChatCompletionDeltaMessage | None:
-    message: dict[str, Any] = {"content": "", "tool_calls": []}
+def _capture_anthropic_delta(delta: dict, index: int | None, state: dict) -> None:
+    block = state["blocks"].get(index)
+    if block is None:
+        return
+    kind = delta["type"]
+    if kind == "text_delta":
+        state["content"] += delta["text"]
+        block["text"] += delta["text"]
+    elif kind == "thinking_delta":
+        state["reasoning_content"] += delta["thinking"]
+        block["thinking"] += delta["thinking"]
+    elif kind == "signature_delta":
+        block["signature"] = block.get("signature", "") + delta["signature"]
+    elif kind == "redacted_thinking_delta":
+        block["data"] = block.get("data", "") + delta["data"]
+    elif kind == "citations_delta":
+        if block.get("citations") is None:
+            block["citations"] = []
+        block["citations"].append(delta["citation"])
+    elif kind == "input_json_delta" and index in state["tool_calls"]:
+        state["arguments"][index].append(delta["partial_json"])
 
-    if isinstance(chunk, RawMessageStartEvent):
-        cache_read_tokens = getattr(chunk.message.usage, "cache_read_input_tokens", 0) or 0
-        cache_creation_tokens = getattr(chunk.message.usage, "cache_creation_input_tokens", 0) or 0
-        prompt_tokens = chunk.message.usage.input_tokens + cache_read_tokens + cache_creation_tokens
-        usage_data: dict[str, Any] = {"prompt_tokens": prompt_tokens}
-        if cache_read_tokens:
-            usage_data["prompt_tokens_details"] = {"cached_tokens": cache_read_tokens}
-        if cache_creation_tokens:
-            usage_data["cache_creation_tokens"] = cache_creation_tokens
-        stream_state["usage"] = usage_data
-        return None
 
-    if isinstance(chunk, RawContentBlockStartEvent):
-        content_block = chunk.content_block.model_dump()
-        stream_state["raw_content"].append(content_block)
-        if chunk.content_block.type == "tool_use":
-            tool_call = {
-                "index": chunk.index,
-                "id": chunk.content_block.id,
-                "function": {"arguments": "", "name": chunk.content_block.name},
-                "type": "function",
+def _prompt_usage(usage: dict, *, stream: bool) -> dict:
+    cached = usage.get("cache_read_input_tokens") or 0
+    created = usage.get("cache_creation_input_tokens") or 0
+    result: dict = {"prompt_tokens": usage["input_tokens"] + cached + created}
+    if cached or not stream:
+        result["prompt_tokens_details"] = {"cached_tokens": cached}
+    if created or not stream:
+        result["cache_creation_tokens"] = created
+    return result
+
+
+def adapt_anthropic_stream_event(chunk: dict, stream_state: dict) -> ChatCompletionDeltaMessage | None:
+    capture = "raw_content" in stream_state
+    kind = chunk["type"]
+    index = chunk.get("index")
+    if kind == "message_start":
+        stream_state["usage"] = _prompt_usage(chunk["message"]["usage"], stream=True)
+    elif kind == "content_block_start":
+        block = _block(chunk["content_block"])
+        if capture:
+            stream_state["raw_content"].append(block)
+            stream_state["blocks"][index] = block
+        calls = []
+        if block["type"] == "tool_use":
+            call = {"index": index, "id": block["id"], "function": {"arguments": "", "name": block["name"]}, "type": "function"}
+            stream_state["tool_calls"][index] = call
+            calls.append(call)
+            if capture:
+                stream_state["arguments"][index] = []
+        return ChatCompletionDeltaMessage.model_validate(
+            {
+                "content": block["text"] if block["type"] == "text" else "",
+                "reasoning_content": block.get("thinking"),
+                "tool_calls": calls,
+                "raw_content": block,
             }
-            stream_state["tool_calls"][chunk.index] = tool_call
-            stream_state["tool_use_blocks"][chunk.index] = content_block
-            message["tool_calls"] = [tool_call]
-        elif chunk.content_block.type == "text":
-            message["content"] = chunk.content_block.text
-        elif chunk.content_block.type == "thinking":
-            message["reasoning_content"] = chunk.content_block.thinking
-        message["raw_content"] = content_block
-        return ChatCompletionDeltaMessage(**message)
-
-    if isinstance(chunk, RawContentBlockDeltaEvent):
-        if chunk.delta.type == "text_delta":
-            message["content"] = chunk.delta.text
-            stream_state["content"] += chunk.delta.text
-            text_block = _last_raw_content(stream_state, "text")
-            if text_block is not None:
-                text_block["text"] += chunk.delta.text
-        elif chunk.delta.type == "thinking_delta":
-            message["reasoning_content"] = chunk.delta.thinking
-            stream_state["reasoning_content"] += chunk.delta.thinking
-            thinking_block = _last_raw_content(stream_state, "thinking")
-            if thinking_block is not None:
-                thinking_block["thinking"] += chunk.delta.thinking
-        elif chunk.delta.type == "signature_delta":
-            thinking_block = _last_raw_content(stream_state, "thinking")
-            if thinking_block is not None:
-                if "signature" not in thinking_block:
-                    thinking_block["signature"] = ""
-                thinking_block["signature"] += chunk.delta.signature
-        elif chunk.delta.type == "citations_delta":
-            citation_data = chunk.delta.citation.model_dump()
-            raw_content = _last_raw_content(stream_state, stream_state["raw_content"][-1]["type"]) if stream_state["raw_content"] else None
-            if raw_content is not None:
-                if "citations" not in raw_content:
-                    raw_content["citations"] = []
-                raw_content["citations"].append(citation_data)
-        elif chunk.delta.type == "input_json_delta" and chunk.index is not None and chunk.index in stream_state["tool_calls"]:
-            tool_call = stream_state["tool_calls"][chunk.index]
-            tool_call["function"]["arguments"] += chunk.delta.partial_json
-            message["tool_calls"] = [
-                {
-                    "index": chunk.index,
-                    "id": tool_call["id"],
-                    "function": {
-                        "arguments": chunk.delta.partial_json,
-                        "name": tool_call["function"]["name"],
-                    },
-                    "type": "function",
-                }
-            ]
-            tool_use_block = stream_state["tool_use_blocks"].get(chunk.index)
-            if tool_use_block is not None:
-                if "input" not in tool_use_block:
-                    tool_use_block["input"] = {}
-                try:
-                    if tool_call["function"]["arguments"]:
-                        tool_use_block["input"] = json.loads(tool_call["function"]["arguments"])
-                    else:
-                        tool_use_block["input"] = {}
-                except json.JSONDecodeError:
-                    pass
-        elif chunk.delta.type == "redacted_thinking_delta":
-            redacted_block = _last_raw_content(stream_state, "redacted_thinking")
-            if redacted_block is not None:
-                if "data" not in redacted_block:
-                    redacted_block["data"] = ""
-                redacted_block["data"] += chunk.delta.data
-
-        message["raw_content"] = chunk.delta.model_dump()
-        return ChatCompletionDeltaMessage(**message)
-
-    if isinstance(chunk, RawMessageDeltaEvent):
-        stream_state["usage"]["completion_tokens"] = chunk.usage.output_tokens
-        stream_state["usage"]["total_tokens"] = stream_state["usage"]["prompt_tokens"] + stream_state["usage"]["completion_tokens"]
-        usage_kwargs: dict[str, Any] = {
-            "prompt_tokens": stream_state["usage"]["prompt_tokens"],
-            "completion_tokens": stream_state["usage"]["completion_tokens"],
-            "total_tokens": stream_state["usage"]["total_tokens"],
-        }
-        if "prompt_tokens_details" in stream_state["usage"]:
-            usage_kwargs["prompt_tokens_details"] = PromptTokensDetails(cached_tokens=stream_state["usage"]["prompt_tokens_details"].get("cached_tokens", 0))
-        if "cache_creation_tokens" in stream_state["usage"]:
-            usage_kwargs["cache_creation_tokens"] = stream_state["usage"]["cache_creation_tokens"]
-        return ChatCompletionDeltaMessage(usage=Usage(**usage_kwargs))
-
-    if isinstance(chunk, RawMessageStopEvent | RawContentBlockStopEvent):
-        return None
-
+        )
+    elif kind == "content_block_delta":
+        delta = chunk["delta"]
+        calls = []
+        if delta["type"] == "input_json_delta" and index is not None and index in stream_state["tool_calls"]:
+            call = stream_state["tool_calls"][index]
+            calls.append({**call, "function": {"arguments": delta["partial_json"], "name": call["function"]["name"]}})
+        if capture:
+            _capture_anthropic_delta(delta, index, stream_state)
+        return ChatCompletionDeltaMessage.model_validate(
+            {
+                "content": delta["text"] if delta["type"] == "text_delta" else "",
+                "reasoning_content": delta.get("thinking"),
+                "tool_calls": calls,
+                "raw_content": delta,
+            }
+        )
+    elif kind == "message_delta":
+        usage = stream_state["usage"]
+        output = chunk["usage"]["output_tokens"]
+        usage.update(completion_tokens=output, total_tokens=usage["prompt_tokens"] + output)
+        return ChatCompletionDeltaMessage(usage=Usage.model_validate(usage))
+    elif kind == "content_block_stop":
+        stream_state["tool_calls"].pop(index, None)
+        if capture:
+            block = stream_state["blocks"].pop(index, None)
+            parts = stream_state["arguments"].pop(index, None)
+            if parts and block is not None:
+                block["input"] = json.loads("".join(parts))
     return None
 
 
-def build_anthropic_completion_message(content_blocks: list[Any], usage: Any) -> ChatCompletionMessage:
-    cache_read_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
-    cache_creation_tokens = getattr(usage, "cache_creation_input_tokens", 0) or 0
-    prompt_tokens = usage.input_tokens + cache_read_tokens + cache_creation_tokens
-    result: dict[str, Any] = {
-        "content": "",
-        "reasoning_content": "",
-        "raw_content": [content_block.model_dump() for content_block in content_blocks],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": usage.output_tokens,
-            "total_tokens": prompt_tokens + usage.output_tokens,
-            "prompt_tokens_details": {
-                "cached_tokens": cache_read_tokens,
-            },
-            "cache_creation_tokens": cache_creation_tokens,
-        },
-    }
-    tool_calls = []
-    for content_block in content_blocks:
-        if isinstance(content_block, TextBlock):
-            result["content"] += content_block.text
-        elif isinstance(content_block, ThinkingBlock):
-            result["reasoning_content"] = content_block.thinking
-        elif isinstance(content_block, ToolUseBlock):
-            tool_calls.append(content_block.model_dump())
-
-    if tool_calls:
-        result["tool_calls"] = refactor_tool_calls(tool_calls)
-
-    return ChatCompletionMessage(**result)
+def build_anthropic_completion_message(content_blocks: list[dict], usage: dict) -> ChatCompletionMessage:
+    counts = _prompt_usage(usage, stream=False)
+    counts.update(completion_tokens=usage["output_tokens"], total_tokens=counts["prompt_tokens"] + usage["output_tokens"])
+    calls = [block for block in content_blocks if block["type"] == "tool_use"]
+    return ChatCompletionMessage.model_validate(
+        {
+            "content": "".join(block["text"] for block in content_blocks if block["type"] == "text"),
+            "reasoning_content": "".join(block["thinking"] for block in content_blocks if block["type"] == "thinking"),
+            "raw_content": [_block(block) for block in content_blocks],
+            "usage": counts,
+            "tool_calls": refactor_tool_calls(calls) if calls else None,
+        }
+    )

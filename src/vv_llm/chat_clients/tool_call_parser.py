@@ -1,13 +1,17 @@
+from __future__ import annotations
+
 import json
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from openai.types.responses.function_tool_param import FunctionToolParam as ResponsesFunctionToolParam
-
-from ..types.llm_parameters import AnthropicToolChoice, AnthropicToolParam, ToolChoice, ToolParam
+if TYPE_CHECKING:
+    from openai.types.responses.function_tool_param import FunctionToolParam as ResponsesFunctionToolParam
+    from ..types.llm_parameters import AnthropicToolChoice, AnthropicToolParam, ToolChoice, ToolParam
 
 
 def tool_schema_for_response_api(tool: ToolParam) -> ResponsesFunctionToolParam:
+    from openai.types.responses.function_tool_param import FunctionToolParam as ResponsesFunctionToolParam
+
     tool_data = cast(dict[str, Any], tool)
     function_data = cast(dict[str, Any], tool_data["function"])
     return ResponsesFunctionToolParam(

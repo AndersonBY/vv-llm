@@ -8,12 +8,13 @@ import struct
 import zlib
 import json
 import socket
+import os
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
-from anthropic import APIStatusError
+from vv_llm.chat_clients._anthropic_http import APIStatusError
 import httpx2
 import pytest
 
@@ -434,17 +435,12 @@ def test_transport_variants_keep_provider_evidence(transport, is_async, stream, 
     protocol = "anthropic" if transport.startswith("anthropic") else "openai"
     if transport == "anthropic_bedrock":
         pytest.importorskip("boto3")
-        # Exercise real HTTP and AWS event decoding, without loading AWS credential files or signing.
-        monkeypatch.setattr("anthropic.lib.bedrock._auth.get_auth_headers", lambda **kwargs: {})
-        from anthropic import AsyncAnthropicBedrock
-
-        class LoopbackAsyncBedrock(AsyncAnthropicBedrock):
-            def __init__(self, **kwargs):
-                # The existing async adapter omits api_base; pin the test SDK to loopback.
-                kwargs["base_url"] = str(kwargs["http_client"].base_url)
-                super().__init__(**kwargs)
-
-        monkeypatch.setattr("vv_llm.chat_clients.anthropic_client.AsyncAnthropicBedrock", LoopbackAsyncBedrock)
+        # Use the supplied loopback credentials with the SDK's own request signer.
+        monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
     result, chunks = run_case(protocol, "refusal", stream, is_async, transport=transport)
     assert result.metadata.finish_reason == ("refusal" if protocol == "anthropic" else "stop")
     assert result.metadata.refusal == (None if protocol == "anthropic" else "Synthetic refusal")

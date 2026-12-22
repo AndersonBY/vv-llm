@@ -5,11 +5,11 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import AsyncGenerator, Generator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from openai import AsyncStream, Stream
+if TYPE_CHECKING:
+    from ..types.llm_parameters import ChatCompletionDeltaMessage
 
-from ..types.llm_parameters import ChatCompletionDeltaMessage
 from ..types.response import FinishReason, ResponseMetadata
 
 
@@ -86,13 +86,15 @@ def copy_evidence(target: ResponseMetadata, source: ResponseMetadata) -> None:
     target.attributes.update(source.attributes)
 
 
-def observe_anthropic_event(metadata: ResponseMetadata, event: Any) -> None:
-    if event.type == "message_delta":
-        reason = getattr(event.delta, "stop_reason", None)
+def observe_anthropic_event(metadata: ResponseMetadata, event: dict) -> None:
+    if event["type"] == "message_start":
+        metadata.response_id = event["message"].get("id")
+    elif event["type"] == "message_delta":
+        reason = event["delta"].get("stop_reason")
         if reason is not None:
             set_finish_reason(metadata, reason)
             record_termination(metadata, "message_delta.stop_reason")
-    elif event.type == "message_stop":
+    elif event["type"] == "message_stop":
         record_termination(metadata, "message_stop")
 
 
@@ -158,6 +160,8 @@ class _DoneDecoder:
 
 
 def observe_openai_done(stream: Any, metadata: ResponseMetadata) -> None:
+    from openai import AsyncStream, Stream
+
     if not isinstance(stream, Stream | AsyncStream):
         _done_observer_unavailable(metadata, "unsupported_stream")
         return
@@ -174,7 +178,7 @@ def observe_openai_done(stream: Any, metadata: ResponseMetadata) -> None:
         _done_observer_unavailable(metadata, "unsupported_decoder")
 
 
-class CompletionStream(Generator[ChatCompletionDeltaMessage, Any, None]):
+class CompletionStream(Generator["ChatCompletionDeltaMessage", Any, None]):
     """Generator protocol plus per-call evidence, also available for empty streams."""
 
     def __init__(self, iterator: Generator[ChatCompletionDeltaMessage, Any, None], metadata: ResponseMetadata):
@@ -218,7 +222,7 @@ class CompletionStream(Generator[ChatCompletionDeltaMessage, Any, None]):
         self._iterator.close()
 
 
-class AsyncCompletionStream(AsyncGenerator[ChatCompletionDeltaMessage, Any]):
+class AsyncCompletionStream(AsyncGenerator["ChatCompletionDeltaMessage", Any]):
     """Asynchronous counterpart; does not read ahead or add terminal chunks."""
 
     def __init__(self, iterator: AsyncGenerator[ChatCompletionDeltaMessage, Any], metadata: ResponseMetadata):

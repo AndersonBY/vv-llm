@@ -1,30 +1,29 @@
+from __future__ import annotations
+
+import sys
 import time
 import asyncio
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable
 from functools import cached_property
-from typing import Any, overload, Literal, cast
+from typing import TYPE_CHECKING, Any, overload, Literal, cast
 
 import httpx2
-from openai import OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI
-from openai._types import Headers, Query, Body
-from openai.types.shared_params.metadata import Metadata
-from openai.types.chat.completion_create_params import ResponseFormat
-from openai.types.chat.chat_completion_modality import ChatCompletionModality
-from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
-from openai.types.chat.chat_completion_stream_options_param import ChatCompletionStreamOptionsParam
-from openai.types.chat.chat_completion_prediction_content_param import ChatCompletionPredictionContentParam
 
-from anthropic import (
-    Anthropic,
-    AsyncAnthropic,
-    AnthropicVertex,
-    AsyncAnthropicVertex,
-    AnthropicBedrock,
-    AsyncAnthropicBedrock,
-)
-from anthropic.types.thinking_config_param import ThinkingConfigParam
+if TYPE_CHECKING:
+    from openai import OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI
+    from openai._types import Headers, Query, Body
+    from openai.types.shared_params.metadata import Metadata
+    from openai.types.chat.completion_create_params import ResponseFormat
+    from openai.types.chat.chat_completion_modality import ChatCompletionModality
+    from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
+    from openai.types.chat.chat_completion_stream_options_param import ChatCompletionStreamOptionsParam
+    from openai.types.chat.chat_completion_prediction_content_param import ChatCompletionPredictionContentParam
+
+    from ..types.llm_parameters import NotGiven, ToolParam, ToolChoice, OpenAINotGiven
+    from ._anthropic_http import AnthropicHTTPClient, AsyncAnthropicHTTPClient
+    from ..types._anthropic import ThinkingConfigParam
 
 from .finish_evidence import CompletionStream, AsyncCompletionStream
 from ..settings import Settings, normalize_settings, order_endpoints
@@ -32,15 +31,8 @@ from ..types import defaults as defs
 from ..types.settings import EndpointOptionDict, SettingsDict
 from ..types.enums import ContextLengthControlType, BackendType
 from ..types.chat_request import CapabilityPolicy, ChatRequest, ModelCapabilities
-from ..types.llm_parameters import (
-    NotGiven,
-    NOT_GIVEN,
-    ToolParam,
-    ToolChoice,
-    OpenAINotGiven,
-    EndpointSetting,
-    ChatCompletionMessage,
-)
+from ..types.llm_parameters import EndpointSetting, ModelSetting, ChatCompletionMessage
+from .reasoning import NOT_GIVEN, is_not_given
 from ..utilities.rate_limiter import SyncMemoryRateLimiter, SyncRedisRateLimiter, SyncDiskCacheRateLimiter
 from ..utilities.rate_limiter import AsyncMemoryRateLimiter, AsyncRedisRateLimiter, AsyncDiskCacheRateLimiter
 from ..retrieval_clients.common import render_template
@@ -74,14 +66,14 @@ def _build_header_context(
         "endpoint_id": str(getattr(endpoint, "id", "") or ""),
         "api_base": str(getattr(endpoint, "api_base", "") or ""),
     }
-    if user is not NOT_GIVEN and user is not None:
+    if user is not NOT_GIVEN and user is not None and not is_not_given(user):
         context["user"] = user
     if header_context:
         context.update(header_context)
     return context
 
 
-def _prepare_model(client: Any, model: str | None) -> None:
+def _prepare_model(client: Any, model: str | None) -> tuple[EndpointSetting, str]:
     if model is not None and model != client.model:
         client.model = model
         if client.random_endpoint:
@@ -90,6 +82,7 @@ def _prepare_model(client: Any, model: str | None) -> None:
     client.model_setting = client.backend_settings.get_model_setting(client.model)
     client.model_id = client.model_setting.id
     client.endpoint, client.model_id = client._set_endpoint()
+    return client.endpoint, client.model_id
 
 
 def _effective_capabilities(client: Any) -> ModelCapabilities:
@@ -111,9 +104,28 @@ def _endpoint_option_enabled(endpoint_option: str | EndpointOptionDict | dict[st
     return not (isinstance(endpoint_option, dict) and endpoint_option.get("enabled") is False)
 
 
-class BaseChatClient(ABC):
+class _ChatDefaults:
+    backend_name: BackendType
+
+    @property
+    def temperature(self) -> float | None | NotGiven:
+        # Public callers can compare the default with the provider's singleton.
+        if self._temperature is NOT_GIVEN and self.backend_name is not BackendType.Anthropic:
+            from openai import NOT_GIVEN as default
+
+            return default
+        return self._temperature
+
+    @temperature.setter
+    def temperature(self, value: float | None | NotGiven) -> None:
+        self._temperature = value
+
+
+class BaseChatClient(_ChatDefaults, ABC):
     DEFAULT_MODEL: str
     BACKEND_NAME: BackendType
+    model_setting: ModelSetting
+    endpoint_id: str
 
     def __init__(
         self,
@@ -253,14 +265,14 @@ class BaseChatClient(ABC):
                     raise ValueError(f"No enabled endpoints available for model {self.model}")
 
                 endpoint = order_endpoints(available_endpoints)[0]
-                if isinstance(endpoint, dict):
+                if isinstance(endpoint, str):
+                    self.endpoint_id = endpoint
+                else:
                     self.endpoint_id = endpoint["endpoint_id"]
                     self.model_id = endpoint.get("model_id") or self.backend_settings.models[self.model].id
                     self.rpm = endpoint.get("rpm", None)
                     self.tpm = endpoint.get("tpm", None)
                     self.concurrent_requests = endpoint.get("concurrent_requests", None)
-                else:
-                    self.endpoint_id = endpoint
                 self.endpoint = self.settings.get_endpoint(self.endpoint_id)
             else:
                 self.endpoint = self.settings.get_endpoint(self.endpoint_id)
@@ -313,7 +325,7 @@ class BaseChatClient(ABC):
     @abstractmethod
     def raw_client(
         self,
-    ) -> OpenAI | AzureOpenAI | Anthropic | AnthropicVertex | AnthropicBedrock | httpx2.Client | None:
+    ) -> OpenAI | AzureOpenAI | AnthropicHTTPClient | httpx2.Client | None:
         pass
 
     @overload
@@ -526,48 +538,44 @@ class BaseChatClient(ABC):
         extra_body: Body | None = None,
         timeout: float | httpx2.Timeout | None | OpenAINotGiven = NOT_GIVEN,
     ) -> CompletionStream:
+        options = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "response_format": response_format,
+            "stream_options": stream_options,
+            "top_p": top_p,
+            "skip_cutoff": skip_cutoff,
+            "audio": audio,
+            "frequency_penalty": frequency_penalty,
+            "logit_bias": logit_bias,
+            "logprobs": logprobs,
+            "max_completion_tokens": max_completion_tokens,
+            "metadata": metadata,
+            "modalities": modalities,
+            "n": n,
+            "parallel_tool_calls": parallel_tool_calls,
+            "prediction": prediction,
+            "presence_penalty": presence_penalty,
+            "reasoning_effort": reasoning_effort,
+            "capability_policy": capability_policy,
+            "thinking": thinking,
+            "seed": seed,
+            "service_tier": service_tier,
+            "stop": stop,
+            "store": store,
+            "top_logprobs": top_logprobs,
+            "user": user,
+            "extra_headers": extra_headers,
+            "header_context": header_context,
+            "extra_query": extra_query,
+            "extra_body": extra_body,
+            "timeout": timeout,
+        }
         create_completion = cast(Any, self.create_completion)
-        return cast(
-            CompletionStream,
-            create_completion(
-                messages=messages,
-                model=model,
-                stream=True,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                tools=tools,
-                tool_choice=tool_choice,
-                response_format=response_format,
-                stream_options=stream_options,
-                top_p=top_p,
-                skip_cutoff=skip_cutoff,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                n=n,
-                parallel_tool_calls=parallel_tool_calls,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                capability_policy=capability_policy,
-                thinking=thinking,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                top_logprobs=top_logprobs,
-                user=user,
-                extra_headers=extra_headers,
-                header_context=header_context,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-            ),
-        )
+        return cast(CompletionStream, create_completion(messages=messages, stream=True, **{key: value for key, value in options.items() if value is not NOT_GIVEN}))
 
     @property
     def capabilities(self) -> ModelCapabilities:
@@ -590,17 +598,23 @@ class BaseChatClient(ABC):
 
     def model_list(self):
         _raw_client = self.raw_client
-        if isinstance(_raw_client, OpenAI | AzureOpenAI):
-            return _raw_client.models.list().model_dump()
-        elif isinstance(_raw_client, Anthropic):
-            return _raw_client.models.list(limit=1000).model_dump()
-        else:
-            raise ValueError(f"Unsupported client type: {type(_raw_client)}")
+        if "openai" in sys.modules:
+            from openai import OpenAI, AzureOpenAI
+
+            if isinstance(_raw_client, OpenAI | AzureOpenAI):
+                return _raw_client.models.list().model_dump()
+        from ._anthropic_http import AnthropicHTTPClient
+
+        if isinstance(_raw_client, AnthropicHTTPClient):
+            return _raw_client.model_list()
+        raise ValueError(f"Unsupported client type: {type(_raw_client)}")
 
 
-class BaseAsyncChatClient(ABC):
+class BaseAsyncChatClient(_ChatDefaults, ABC):
     DEFAULT_MODEL: str
     BACKEND_NAME: BackendType
+    model_setting: ModelSetting
+    endpoint_id: str
 
     def __init__(
         self,
@@ -745,14 +759,14 @@ class BaseAsyncChatClient(ABC):
                     raise ValueError(f"No enabled endpoints available for model {self.model}")
 
                 endpoint = order_endpoints(available_endpoints)[0]
-                if isinstance(endpoint, dict):
+                if isinstance(endpoint, str):
+                    self.endpoint_id = endpoint
+                else:
                     self.endpoint_id = endpoint["endpoint_id"]
                     self.model_id = endpoint.get("model_id") or self.backend_settings.models[self.model].id
                     self.rpm = endpoint.get("rpm", None)
                     self.tpm = endpoint.get("tpm", None)
                     self.concurrent_requests = endpoint.get("concurrent_requests", None)
-                else:
-                    self.endpoint_id = endpoint
                 self.endpoint = self.settings.get_endpoint(self.endpoint_id)
             else:
                 self.endpoint = self.settings.get_endpoint(self.endpoint_id)
@@ -807,7 +821,7 @@ class BaseAsyncChatClient(ABC):
     @abstractmethod
     def raw_client(
         self,
-    ) -> AsyncOpenAI | AsyncAzureOpenAI | AsyncAnthropic | AsyncAnthropicVertex | AsyncAnthropicBedrock | httpx2.AsyncClient | None:
+    ) -> AsyncOpenAI | AsyncAzureOpenAI | AsyncAnthropicHTTPClient | httpx2.AsyncClient | None:
         pass
 
     @overload
@@ -1020,48 +1034,44 @@ class BaseAsyncChatClient(ABC):
         extra_body: Body | None = None,
         timeout: float | httpx2.Timeout | None | OpenAINotGiven = NOT_GIVEN,
     ) -> AsyncCompletionStream:
+        options = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "response_format": response_format,
+            "stream_options": stream_options,
+            "top_p": top_p,
+            "skip_cutoff": skip_cutoff,
+            "audio": audio,
+            "frequency_penalty": frequency_penalty,
+            "logit_bias": logit_bias,
+            "logprobs": logprobs,
+            "max_completion_tokens": max_completion_tokens,
+            "metadata": metadata,
+            "modalities": modalities,
+            "n": n,
+            "parallel_tool_calls": parallel_tool_calls,
+            "prediction": prediction,
+            "presence_penalty": presence_penalty,
+            "reasoning_effort": reasoning_effort,
+            "capability_policy": capability_policy,
+            "thinking": thinking,
+            "seed": seed,
+            "service_tier": service_tier,
+            "stop": stop,
+            "store": store,
+            "top_logprobs": top_logprobs,
+            "user": user,
+            "extra_headers": extra_headers,
+            "header_context": header_context,
+            "extra_query": extra_query,
+            "extra_body": extra_body,
+            "timeout": timeout,
+        }
         create_completion = cast(Any, self.create_completion)
-        return cast(
-            AsyncCompletionStream,
-            await create_completion(
-                messages=messages,
-                model=model,
-                stream=True,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                tools=tools,
-                tool_choice=tool_choice,
-                response_format=response_format,
-                stream_options=stream_options,
-                top_p=top_p,
-                skip_cutoff=skip_cutoff,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                n=n,
-                parallel_tool_calls=parallel_tool_calls,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                capability_policy=capability_policy,
-                thinking=thinking,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                top_logprobs=top_logprobs,
-                user=user,
-                extra_headers=extra_headers,
-                header_context=header_context,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-            ),
-        )
+        return cast(AsyncCompletionStream, await create_completion(messages=messages, stream=True, **{key: value for key, value in options.items() if value is not NOT_GIVEN}))
 
     @property
     def capabilities(self) -> ModelCapabilities:
@@ -1084,9 +1094,13 @@ class BaseAsyncChatClient(ABC):
 
     async def model_list(self):
         _raw_client = self.raw_client
-        if isinstance(_raw_client, AsyncOpenAI | AsyncAzureOpenAI):
-            return (await _raw_client.models.list()).model_dump()
-        elif isinstance(_raw_client, AsyncAnthropic):
-            return (await _raw_client.models.list(limit=1000)).model_dump()
-        else:
-            raise ValueError(f"Unsupported client type: {type(_raw_client)}")
+        if "openai" in sys.modules:
+            from openai import AsyncOpenAI, AsyncAzureOpenAI
+
+            if isinstance(_raw_client, AsyncOpenAI | AsyncAzureOpenAI):
+                return (await _raw_client.models.list()).model_dump()
+        from ._anthropic_http import AsyncAnthropicHTTPClient
+
+        if isinstance(_raw_client, AsyncAnthropicHTTPClient):
+            return await _raw_client.model_list()
+        raise ValueError(f"Unsupported client type: {type(_raw_client)}")

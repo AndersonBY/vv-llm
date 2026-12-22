@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Final
 
 
 class BackendType(str, Enum):
@@ -128,3 +129,6 @@ class ContextLengthControlType(str, Enum):
     def __repr__(self):
         """Get a string representation."""
         return f'"{self.value}"'
+
+
+CONTEXT_LENGTH_CONTROL: Final = ContextLengthControlType.Latest

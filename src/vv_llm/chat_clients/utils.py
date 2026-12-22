@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 # @Author: Bi Ying
 # @Date:   2024-07-26 14:48:55
 import re
@@ -9,22 +11,18 @@ from collections import OrderedDict
 from math import ceil
 from collections.abc import Iterable
 from threading import RLock
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx2
-import tiktoken
-from anthropic import Anthropic, AnthropicVertex
-from anthropic._types import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
-from openai.types.chat import ChatCompletionMessageParam
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletionMessageParam
+    from ..types.llm_parameters import NotGiven, ToolParam
 
 from ..settings import settings, order_endpoints
 from ..utilities.retry import Retry
-from ..utilities.gcp_token import get_token_with_cache
 from ..types.enums import BackendType
 from ..types.llm_parameters import (
-    NotGiven,
-    NOT_GIVEN,
-    ToolParam,
     VectorVeinMessage,
     VectorVeinWorkflowMessage,
 )
@@ -52,6 +50,8 @@ def get_gpt_35_encoding():
     global gpt_35_encoding
     with _encoding_cache_lock:
         if gpt_35_encoding is None:
+            import tiktoken
+
             gpt_35_encoding = tiktoken.encoding_for_model("gpt-3.5-turbo")
     return gpt_35_encoding
 
@@ -60,6 +60,8 @@ def get_gpt_4o_encoding():
     global gpt_4o_encoding
     with _encoding_cache_lock:
         if gpt_4o_encoding is None:
+            import tiktoken
+
             gpt_4o_encoding = tiktoken.encoding_for_model("gpt-4o")
     return gpt_4o_encoding
 
@@ -274,105 +276,24 @@ def get_token_counts(text: str | dict, model: str = "", use_token_server_first: 
         return result["totalTokens"]
     elif model.startswith("claude"):
         backend_setting = settings.get_backend(BackendType.Anthropic)
-        try:
-            for endpoint_choice in backend_setting.models[model].endpoints:
-                if not _endpoint_choice_enabled(endpoint_choice):
-                    continue
-                if isinstance(endpoint_choice, dict):
-                    endpoint_id = endpoint_choice["endpoint_id"]
-                else:
-                    endpoint_id = endpoint_choice
-                endpoint_id = cast(str, endpoint_id)
+        from ._anthropic_http import AnthropicHTTPClient
 
+        setting = backend_setting.models.get(model)
+        if setting is not None:
+            for binding in order_endpoints(setting.endpoints):
+                if not _endpoint_choice_enabled(binding):
+                    continue
+                endpoint_id = binding if isinstance(binding, str) else binding["endpoint_id"]
+                endpoint = settings.get_endpoint(endpoint_id)
+                if not endpoint.enabled or (endpoint.endpoint_type or "").startswith("openai"):
+                    continue
+                model_id = (binding.get("model_id") if isinstance(binding, dict) else None) or setting.id
+                client = AnthropicHTTPClient(endpoint)
                 try:
-                    endpoint = settings.get_endpoint(endpoint_id)
-                    if not endpoint.enabled:
-                        continue
-                except ValueError:
-                    continue
+                    return client.count_tokens(model_id, [{"role": "user", "content": text}])
+                finally:
+                    client.close()
 
-                http_client = httpx2.Client(proxy=endpoint.proxy) if endpoint.proxy else None
-
-                if endpoint.is_bedrock or endpoint.endpoint_type == "anthropic_bedrock":
-                    try:
-                        import boto3
-
-                        if endpoint.credentials is None:
-                            warnings.warn("Anthropic Bedrock endpoint requires credentials", stacklevel=2)
-                            continue
-                        bedrock_credentials = cast(dict[str, Any], endpoint.credentials)
-                        client = boto3.client(
-                            "bedrock-runtime",
-                            region_name=endpoint.region,
-                            aws_access_key_id=bedrock_credentials.get("access_key"),
-                            aws_secret_access_key=bedrock_credentials.get("secret_key"),
-                        )
-                        tokens = client.count_tokens(
-                            # modelId=endpoint_choice["model_id"],
-                            modelId="anthropic.claude-sonnet-4-20250514-v1:0",
-                            input={
-                                "converse": {
-                                    "messages": [
-                                        {
-                                            "role": "user",
-                                            "content": [{"text": text}],
-                                        }
-                                    ]
-                                },
-                            },
-                        ).get("inputTokens")
-                        if tokens is None:
-                            continue
-                        else:
-                            return tokens
-                    except Exception as e:
-                        warnings.warn(f"Anthropic Bedrock token counting initialization failed: {e}", stacklevel=2)
-                        continue
-                elif endpoint.is_vertex or endpoint.endpoint_type == "anthropic_vertex":
-                    if endpoint.credentials is None:
-                        warnings.warn("Anthropic Vertex endpoint requires credentials", stacklevel=2)
-                        continue
-
-                    access_token, expires_at = get_token_with_cache(
-                        credentials=endpoint.credentials,
-                        proxy=endpoint.proxy,
-                        cached_token=endpoint.access_token,
-                        cached_expires_at=endpoint.access_token_expires_at,
-                    )
-                    endpoint.access_token = access_token
-                    endpoint.access_token_expires_at = expires_at
-
-                    if endpoint.api_base is None:
-                        base_url = None
-                    else:
-                        base_url = f"{endpoint.api_base}{endpoint.region}-aiplatform/v1"
-
-                    region = ANTHROPIC_NOT_GIVEN if endpoint.region is None else endpoint.region
-                    return (
-                        AnthropicVertex(
-                            region=region,
-                            base_url=base_url,
-                            project_id=endpoint.credentials.get("quota_project_id", NOT_GIVEN),
-                            access_token=access_token,
-                            http_client=http_client,
-                        )
-                        .messages.count_tokens(messages=[{"role": "user", "content": text}], model=model)
-                        .input_tokens
-                    )
-                elif endpoint.endpoint_type in ("default", "anthropic"):
-                    return (
-                        Anthropic(
-                            api_key=endpoint.api_key,
-                            base_url=endpoint.api_base,
-                            http_client=http_client,
-                        )
-                        .messages.count_tokens(messages=[{"role": "user", "content": text}], model=model)
-                        .input_tokens
-                    )
-        except Exception as e:
-            warnings.warn(f"Anthropic token counting failed: {e}", stacklevel=2)
-
-        # TODO: Use anthropic token counting
         warnings.warn("Fallback to GPT-4o token counting", stacklevel=2)
         return len(get_gpt_4o_encoding().encode(text))
     elif model.startswith("deepseek"):
@@ -478,7 +399,7 @@ def calculate_image_tokens(width: int, height: int, model: str = "gpt-4o"):
 
 def get_message_token_counts(
     messages: list,
-    tools: list | Iterable[ToolParam] | NotGiven = NOT_GIVEN,
+    tools: list | Iterable[ToolParam] | NotGiven | None = None,
     model: str = "gpt-4o",
     native_multimodal: bool = True,
 ) -> int:
@@ -972,7 +893,7 @@ def format_messages(
                 formatted_messages.extend(format_workflow_messages(cast(VectorVeinWorkflowMessage, vectorvein_message), content, backend))
         else:
             # 处理 OpenAI 格式的消息
-            message = cast(ChatCompletionMessageParam, message)
+            message = cast("ChatCompletionMessageParam", message)
             formatted_message = transform_from_openai_message(
                 message,
                 backend,

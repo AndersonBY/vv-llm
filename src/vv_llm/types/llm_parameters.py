@@ -1,34 +1,63 @@
 # @Author: Bi Ying
 # @Date:   2024-07-26 23:48:04
-from collections.abc import Iterable
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from typing_extensions import TypedDict, NotRequired
 
-import httpx2
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
-from anthropic._types import NotGiven as AnthropicNotGiven
-from anthropic._types import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
-from anthropic.types import ToolParam as AnthropicToolParam
-from anthropic.types import ThinkingConfigParam, ThinkingConfigEnabledParam
-from anthropic.types.message_create_params import ToolChoice as AnthropicToolChoice
-
-from openai import OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI
-from openai._types import NotGiven as OpenAINotGiven
-from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
-from openai.types.chat import ChatCompletionMessageParam
-from openai.types.chat.completion_create_params import ResponseFormat
-from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall
-from openai.types.chat.chat_completion_message_tool_call import ChatCompletionMessageToolCall
-from openai.types.chat.chat_completion_function_tool_param import ChatCompletionFunctionToolParam
-from openai.types.chat.chat_completion_stream_options_param import ChatCompletionStreamOptionsParam
-from openai.types.chat.chat_completion_tool_choice_option_param import ChatCompletionToolChoiceOptionParam
-from openai.types.completion_usage import CompletionTokensDetails, PromptTokensDetails
-
+from .._lazy import lazy_exports
 from . import defaults as defs
 from .chat_request import Modality, ModelCapabilities, StructuredOutputCapability, _legacy_capabilities
 from .settings import EndpointOptionDict
-from .response import ResponseMetadata
+from .response import ChatCompletionMessage, ChatCompletionDeltaMessage, Usage
+
+
+if TYPE_CHECKING:
+    from ._openai import (
+        ChatCompletionMessageParam,
+        ChatCompletionStreamOptionsParam,
+        NOT_GIVEN,
+        OpenAIToolParam,
+        ToolParam,
+        Tools,
+        ToolChoice,
+        OPENAI_NOT_GIVEN,
+        ResponseFormat,
+        OpenAINotGiven as OpenAINotGiven,
+    )
+    from ._anthropic import (
+        AnthropicNotGiven as AnthropicNotGiven,
+        ANTHROPIC_NOT_GIVEN,
+        AnthropicToolParam,
+        ThinkingConfigParam,
+        ThinkingConfigEnabledParam,
+        AnthropicToolChoice,
+    )
+    from ._sentinels import NotGiven
+
+
+__getattr__, __dir__ = lazy_exports(
+    __name__,
+    {
+        "ChatCompletionMessageParam": "._openai",
+        "ChatCompletionStreamOptionsParam": "._openai",
+        "NOT_GIVEN": "._openai",
+        "OpenAIToolParam": "._openai",
+        "ToolParam": "._openai",
+        "Tools": "._openai",
+        "ToolChoice": "._openai",
+        "OPENAI_NOT_GIVEN": "._openai",
+        "ResponseFormat": "._openai",
+        "OpenAINotGiven": "._openai",
+        "AnthropicNotGiven": "._anthropic",
+        "ANTHROPIC_NOT_GIVEN": "._anthropic",
+        "AnthropicToolParam": "._anthropic",
+        "ThinkingConfigParam": "._anthropic",
+        "ThinkingConfigEnabledParam": "._anthropic",
+        "AnthropicToolChoice": "._anthropic",
+        "NotGiven": "._sentinels",
+    },
+)
 
 
 class VectorVeinTextMessage(TypedDict):
@@ -104,6 +133,18 @@ class EndpointSetting(BaseModel):
         return value
 
     def model_list(self):
+        if self.endpoint_type == "anthropic":
+            from ..chat_clients._anthropic_http import AnthropicHTTPClient
+
+            native = AnthropicHTTPClient(self)
+            try:
+                return native.model_list()
+            finally:
+                native.close()
+
+        import httpx2
+        from openai import AzureOpenAI, OpenAI
+
         http_client = httpx2.Client(proxy=self.proxy) if self.proxy is not None else None
 
         if self.is_azure:
@@ -125,6 +166,18 @@ class EndpointSetting(BaseModel):
         return _client.models.list().model_dump()
 
     async def amodel_list(self):
+        if self.endpoint_type == "anthropic":
+            from ..chat_clients._anthropic_http import AsyncAnthropicHTTPClient
+
+            native = AsyncAnthropicHTTPClient(self)
+            try:
+                return await native.model_list()
+            finally:
+                await native.close()
+
+        import httpx2
+        from openai import AsyncAzureOpenAI, AsyncOpenAI
+
         http_client = httpx2.AsyncClient(proxy=self.proxy) if self.proxy is not None else None
 
         if self.is_azure:
@@ -265,69 +318,6 @@ class RetrievalBackendSettings(BaseModel):
                 model_setting.endpoints = [self.default_endpoint]
             return model_setting
         raise ValueError(f"Model {model_name} not found in {self.models}")
-
-
-class Usage(BaseModel):
-    completion_tokens: int
-
-    prompt_tokens: int
-
-    total_tokens: int
-
-    cache_creation_tokens: int | None = None
-    """Prompt tokens written into a provider-side cache, when reported."""
-
-    completion_tokens_details: CompletionTokensDetails | None = None
-    """Breakdown of tokens used in a completion."""
-
-    prompt_tokens_details: PromptTokensDetails | None = None
-    """Breakdown of tokens used in the prompt."""
-
-
-class ChatCompletionMessage(BaseModel):
-    metadata: ResponseMetadata | None = None
-
-    content: str | None = None
-
-    reasoning_content: str | None = None
-
-    raw_content: list[dict] | None = None
-
-    tool_calls: list[ChatCompletionMessageToolCall] | None = None
-    """The tool calls generated by the model, such as function calls."""
-
-    function_call_arguments: dict | None = None
-
-    usage: Usage | None = None
-
-
-class ChatCompletionDeltaMessage(BaseModel):
-    metadata: ResponseMetadata | None = None
-
-    content: str | None = None
-
-    reasoning_content: str | None = None
-
-    raw_content: dict | None = None
-
-    tool_calls: list[ChoiceDeltaToolCall] | None = None
-    """The tool calls generated by the model, such as function calls."""
-
-    function_call_arguments: dict | None = None
-
-    usage: Usage | None = None
-
-
-NotGiven = AnthropicNotGiven | OpenAINotGiven
-
-NOT_GIVEN = OPENAI_NOT_GIVEN
-
-OpenAIToolParam = ChatCompletionFunctionToolParam
-ToolParam = OpenAIToolParam
-
-Tools = Iterable[ToolParam]
-
-ToolChoice = ChatCompletionToolChoiceOptionParam
 
 
 __all__ = [

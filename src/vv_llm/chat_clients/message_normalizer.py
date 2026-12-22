@@ -1,15 +1,11 @@
+from __future__ import annotations
+
 import json
 import re
 from collections.abc import Iterable
 from typing import Any
 
-from anthropic.types import (
-    MessageParam,
-    RedactedThinkingBlock,
-    TextBlock,
-    ThinkingBlock,
-    ToolUseBlock,
-)
+from pydantic import BaseModel
 
 from ..types.enums import BackendType
 
@@ -140,7 +136,7 @@ def format_messages_alternate(messages: list) -> list:
     return formatted_messages
 
 
-def refactor_into_openai_messages(messages: Iterable[MessageParam]):
+def refactor_into_openai_messages(messages: Iterable[dict]):
     """Convert Anthropic blocks into OpenAI-like message format."""
     formatted_messages = []
     for message in messages:
@@ -150,11 +146,11 @@ def refactor_into_openai_messages(messages: Iterable[MessageParam]):
         elif isinstance(content, list):
             _content = []
             for item in content:
-                if isinstance(item, TextBlock | ToolUseBlock):
-                    _content.append(item.model_dump())
-                elif isinstance(item, ThinkingBlock | RedactedThinkingBlock):
+                if isinstance(item, BaseModel):
+                    item = item.model_dump()
+                if isinstance(item, dict) and item.get("type") in ("thinking", "redacted_thinking"):
                     continue
-                elif isinstance(item, dict) and item.get("type") == "image":
+                if isinstance(item, dict) and item.get("type") == "image":
                     source = item.get("source", {})
                     image_data = source.get("data", "") if isinstance(source, dict) else ""
                     media_type = source.get("media_type", "") if isinstance(source, dict) else ""
