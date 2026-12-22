@@ -131,14 +131,15 @@ class ModelCapabilities(BaseModel):
         response_format_available: bool,
         native_multimodal: bool,
     ) -> ModelCapabilities:
-        input_modalities = {Modality.TEXT}
-        if native_multimodal:
-            input_modalities.add(Modality.IMAGE)
-        return cls(
-            tools=function_call_available,
-            structured_output=StructuredOutputCapability.JSON_SCHEMA if response_format_available else StructuredOutputCapability.NONE,
-            input_modalities=input_modalities,
-        )
+        return cls.model_validate(_legacy_capabilities(function_call_available, response_format_available, native_multimodal))
+
+
+def _legacy_capabilities(tools: bool, structured: bool, multimodal: bool) -> dict[str, object]:
+    return {
+        "tools": tools,
+        "structured_output": StructuredOutputCapability.JSON_SCHEMA if structured else StructuredOutputCapability.NONE,
+        "input_modalities": {Modality.TEXT, Modality.IMAGE} if multimodal else {Modality.TEXT},
+    }
 
 
 class ChatRequestOptions(BaseModel):

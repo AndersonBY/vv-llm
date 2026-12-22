@@ -5,7 +5,7 @@ from typing import Literal
 from typing_extensions import TypedDict, NotRequired
 
 import httpx2
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from anthropic._types import NotGiven as AnthropicNotGiven
 from anthropic._types import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
@@ -26,7 +26,7 @@ from openai.types.chat.chat_completion_tool_choice_option_param import ChatCompl
 from openai.types.completion_usage import CompletionTokensDetails, PromptTokensDetails
 
 from . import defaults as defs
-from .chat_request import Modality, ModelCapabilities, StructuredOutputCapability
+from .chat_request import Modality, ModelCapabilities, StructuredOutputCapability, _legacy_capabilities
 from .settings import EndpointOptionDict
 from .response import ResponseMetadata
 
@@ -158,6 +158,17 @@ class ModelSetting(BaseModel):
     max_output_tokens: int | None = Field(None, description="Maximum number of output tokens allowed.")
     capabilities: ModelCapabilities | None = Field(None, description="Provider-neutral model capabilities.")
 
+    @field_validator("capabilities", mode="before")
+    @classmethod
+    def _inherit_legacy_flags(cls, value: object, info: ValidationInfo) -> object:
+        if isinstance(value, ModelCapabilities):
+            value = value.model_dump(exclude_unset=True)
+        if not isinstance(value, dict):
+            return value
+        # Merge before validation so the catalog is validated once, including overrides.
+        legacy = _legacy_capabilities(info.data.get("function_call_available", False), info.data.get("response_format_available", False), info.data.get("native_multimodal", False))
+        return {**legacy, **value}
+
     @model_validator(mode="after")
     def normalize_capabilities(self) -> "ModelSetting":
         if self.capabilities is None:
@@ -168,12 +179,6 @@ class ModelSetting(BaseModel):
             )
             return self
 
-        inherited = ModelCapabilities.from_legacy(
-            function_call_available=self.function_call_available,
-            response_format_available=self.response_format_available,
-            native_multimodal=self.native_multimodal,
-        ).model_dump()
-        self.capabilities = ModelCapabilities.model_validate({**inherited, **self.capabilities.model_dump(exclude_unset=True)})
         self.function_call_available = self.capabilities.tools
         self.response_format_available = self.capabilities.structured_output is not StructuredOutputCapability.NONE
         self.native_multimodal = Modality.IMAGE in self.capabilities.input_modalities
@@ -198,23 +203,20 @@ class BackendSettings(BaseModel):
         for model_name, model_data in default_models.items():
             user_model_data = input_models.get(model_name, {})
             merged_model_data = {**model_data, **user_model_data}
-            if "capabilities" in merged_model_data and ("capabilities" not in user_model_data or isinstance(user_model_data["capabilities"], dict)):
-                inherited = ModelCapabilities.from_legacy(
-                    function_call_available=bool(merged_model_data.get("function_call_available")),
-                    response_format_available=bool(merged_model_data.get("response_format_available")),
-                    native_multimodal=bool(merged_model_data.get("native_multimodal")),
-                ).model_dump()
-                capabilities = ModelCapabilities.model_validate({**inherited, **(model_data.get("capabilities") or {})})
+            if user_model_data and "capabilities" in merged_model_data and isinstance(user_model_data.get("capabilities", {}), dict):
+                capabilities = dict(model_data.get("capabilities") or {})
                 if "function_call_available" in user_model_data:
-                    capabilities.tools = bool(user_model_data["function_call_available"])
+                    capabilities.pop("tools", None)
                 if "response_format_available" in user_model_data:
-                    capabilities.structured_output = StructuredOutputCapability.JSON_SCHEMA if user_model_data["response_format_available"] else StructuredOutputCapability.NONE
-                if "native_multimodal" in user_model_data:
+                    capabilities.pop("structured_output", None)
+                if "native_multimodal" in user_model_data and "input_modalities" in capabilities:
+                    modalities = set(capabilities["input_modalities"])
                     if user_model_data["native_multimodal"]:
-                        capabilities.input_modalities.add(Modality.IMAGE)
+                        modalities.add(Modality.IMAGE)
                     else:
-                        capabilities.input_modalities.discard(Modality.IMAGE)
-                merged_model_data["capabilities"] = ModelCapabilities.model_validate({**capabilities.model_dump(), **user_model_data.get("capabilities", {})})
+                        modalities.discard(Modality.IMAGE)
+                    capabilities["input_modalities"] = modalities
+                merged_model_data["capabilities"] = {**capabilities, **user_model_data.get("capabilities", {})}
             updated_models[model_name] = ModelSetting(**merged_model_data)
 
         # Add any new models from input that weren't in defaults
