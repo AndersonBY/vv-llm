@@ -28,6 +28,19 @@ def test_shared_reasoning_cases(case):
         request.validate_capabilities(capabilities, CapabilityPolicy.PASSTHROUGH)
 
 
+def test_kimi_k32_flash_preserves_efforts_and_requires_thinking():
+    model = Settings().backends.moonshot.models["kimi-k3.2-flash"]
+    for effort in ("low", "medium", "high", "xhigh", "max"):
+        model.capabilities.validate_reasoning_effort(effort, model.id, CapabilityPolicy.STRICT)
+        _, body = resolve_reasoning_effort(effort, None, "chat", "moonshot", model.id)
+        assert body == {"reasoning_effort": effort}
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        model.capabilities.validate_reasoning_effort("none", model.id, CapabilityPolicy.STRICT)
+    request = ChatRequest(model=model.id, messages=[], options=ChatRequestOptions(thinking=ThinkingPreference.disabled()))
+    with pytest.raises(ValueError, match="always enabled"):
+        request.validate_capabilities(model.capabilities, CapabilityPolicy.STRICT)
+
+
 def test_zhipuai_catalog_distinguishes_efforts_aliases_and_thinking():
     for model in ("glm-5.2", "glm-5.3", "glm-5.3-flash"):
         capabilities = ModelCapabilities(**ZHIPUAI_MODELS[model]["capabilities"])

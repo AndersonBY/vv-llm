@@ -19,7 +19,7 @@ _LOCK_NAME = "consumer-lock.v1.json"
 _MANIFEST_NAME = "manifest.json"
 _CHECKSUMS_NAME = "checksums.sha256"
 _DEFAULT_CATALOG = "default-chat-catalog.json"
-CONSUMER_LOCK_SHA256: Final[str] = "56bcbfddecf1d1ce497d1fb9ab7b1daae4f735d3fad5c98a2de44f48dfcfeb9b"
+CONSUMER_LOCK_SHA256: Final[str] = "5db0ce31dfce05e089122c5faaef24d19a51aaab2dbdb1de65bec2ec38e59999"
 
 
 class ContractIntegrityError(RuntimeError):
@@ -67,7 +67,7 @@ class ContractVerification:
 CONTRACT_VERSION: Final[str] = "1.3.14"
 SCHEMA_VERSION: Final[int] = 2
 FIXTURE_VERSION: Final[int] = 2
-CATALOG_REVISION: Final[int] = 33
+CATALOG_REVISION: Final[int] = 34
 
 
 def _resource(name: str):
